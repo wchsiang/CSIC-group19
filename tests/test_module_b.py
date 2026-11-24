@@ -198,6 +198,32 @@ class ModuleBTest(unittest.TestCase):
         self.assertEqual(updated['action_items'][0]['due'], '明天')
         self.assertEqual(updated['provider'], '人工微調')
 
+    def test_manual_edit_keeps_stale_flag(self):
+        # Regression: editing a summary of an old transcript must not mark it as up to date.
+        _, meeting = self.request('/api/meetings', 'POST', {
+            'title': '過期摘要測試',
+            'transcript': '小明：我負責前端，週五完成。'
+        })
+        meeting_id = meeting['id']
+        self.request(f'/api/meetings/{meeting_id}/summary', 'POST')
+        status, _ = self.request(f'/api/meetings/{meeting_id}', 'PUT', {
+            'title': meeting['title'], 'transcript': '小明：改成我負責後端。', 'revision': 1
+        })
+        self.assertEqual(status, 200)
+
+        status, edited = self.request(f'/api/meetings/{meeting_id}/summary', 'PUT', {
+            'summary': '只改了措辭的摘要。', 'decisions': [], 'action_items': []
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(edited['source_revision'], 1)
+        self.assertTrue(edited['is_stale'])
+        self.assertTrue(self.request(f'/api/meetings/{meeting_id}/summary')[1]['is_stale'])
+
+        # Regenerating from the new transcript is what clears the flag.
+        status, fresh = self.request(f'/api/meetings/{meeting_id}/summary', 'POST')
+        self.assertEqual(fresh['source_revision'], 2)
+        self.assertFalse(fresh['is_stale'])
+
     def test_summary_error_handling(self):
         status, _ = self.request('/api/meetings/non-existent-id/summary')
         self.assertEqual(status, 404)

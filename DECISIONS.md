@@ -64,3 +64,10 @@ Why: volunteered.
   2. 摘要以多行文字框（Textarea）編輯，決策支援換行直接增刪改，待辦表格支援單列即時修改、增行與刪除列。
   3. 儲存時前端自動發送 `PUT /api/meetings/{id}/summary`，將來源標籤更新為 `✨ 由 人工微調 整理`，不影響原文版本與 revision 樂觀鎖衝突機制。
 - 證據：`static/index.html`、`static/app.js`、`static/style.css`、`tests/test_module_b.py`。
+
+## 2026-11-24 — 人工修改摘要不應清除「摘要待更新」警示（待審查）
+
+- 問題：依 B 模組的過期偵測決策，原文 `revision` 大於摘要的 `source_revision` 時應提示重新產生。但 `PUT /api/meetings/{id}/summary` 把 `source_revision` 設為目前原文版本，所以只要人工修改一次摘要（即使只改措辭），警示就會消失，而摘要內容仍對應舊原文。
+- 選擇：人工修改保留摘要原本的 `source_revision`；只有重新產生摘要才會更新。
+- 另一種解讀：人工修改可視為「已對照新原文確認」，因此清除警示。專案文件沒有這樣的說明，且修正錯字不等於確認內容，故採用前者；請審查者確認。
+- 證據：`app.py`、`tests/test_module_b.py`（`test_manual_edit_keeps_stale_flag`）。

@@ -307,9 +307,14 @@ def handler_for(store):
                     data = json.loads(self.rfile.read(length).decode('utf-8'))
                     if not isinstance(data, dict):
                         return self.reply(400, {'error': '請提供 JSON 物件。'})
+                    # Keep the transcript revision the summary was generated from.
+                    # A manual edit does not make a summary of an older transcript
+                    # up to date, so it must not clear the stale flag.
+                    existing = store.get_summary(meeting_id)
+                    source_revision = existing['source_revision'] if existing else meeting['revision']
                     saved = store.save_summary(
                         meeting_id,
-                        meeting['revision'],
+                        source_revision,
                         data.get('summary', ''),
                         data.get('decisions', []),
                         data.get('action_items', []),

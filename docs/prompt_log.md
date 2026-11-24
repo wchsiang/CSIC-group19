@@ -1,5 +1,15 @@
 # AI interaction log — A & B modules
 
+## 人工修改摘要清除過期警示的修正（2026-11-24）
+
+使用者提示原文：「Can you give me a fix patch first then」、「Can you make the two changes separate then」
+
+採用：`app.py` 的摘要 `PUT` 改為保留原本的 `source_revision`；新增回歸測試 `test_manual_edit_keeps_stale_flag`。AI 先在 `main` 上重現問題（修改原文後 `is_stale` 為 true，人工改措辭後變成 false）再修正。所有自動測試通過；他人審查尚待進行。
+
+AI 工具：Claude Code。
+
+---
+
 ## B 模組：介面 API Key 設定與多模型支援（Gemini / Claude / OpenAI）（2026-11-22）
 
 使用者提示原文：
