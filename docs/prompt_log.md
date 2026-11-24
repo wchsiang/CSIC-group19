@@ -95,3 +95,13 @@ AI 工具：Antigravity AI (Gemini)。
 - 使用者回報第一版本機操作沒有問題；未聲稱完成逐行程式碼審查。
 - 其他組員能否解釋程式、Code Steward 審查及團隊技術決策：待完成。
 - 每個實際 PR 應揭露 AI 協助並連結本紀錄，由非作者組員完成 review 後再合併。
+
+## 修正：人工修改摘要時「摘要待更新」警示被清除（2026-11-24）
+
+使用者提示原文：「Can you give me a fix patch first then」
+
+採用：人工修改摘要時保留原本的 `source_revision`，並新增一個回歸測試。尚待組員審查。
+
+AI 工具：Claude Code。
+
+---
