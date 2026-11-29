@@ -1,4 +1,48 @@
-# AI interaction log — A & B modules
+# AI interaction log — A, B & D modules
+
+## D 模組：跨會議待辦總覽（2026-11-25）
+
+工具：Claude Code（Anthropic）。使用者：莊沐學。
+
+使用者提示原文（依序）：「What if we changed B so that the model generates changes instead of the whole blob?」→「Do your recommendation then」。
+
+AI 建議與使用者決定：AI 比較「JSON 加 done 欄位」、「模型輸出差異操作」與「獨立資料表＋伺服器對應」三案，建議 CP2 先採第三案、之後再升級為模型差異；使用者採納。理由與暫緩方案記於 `DECISIONS.md` 2026-11-25。
+
+採用：
+1. `app.py`：`action_items` 資料表、舊資料補建、`_reconcile_action_items` 對應邏輯、`GET/PUT/DELETE /api/action-items`，刪除會議時一併刪除待辦。
+2. `static/`：摘要表格新增狀態欄；編輯表單保留項目 id；待辦總覽（負責人篩選、顯示已完成、保留／移除標記項目、開啟會議）。
+3. `tests/test_module_d.py` 11 項、`tests/test_frontend.cjs` 新增 4 項。
+
+修改：新增的前端測試發現錯誤——更新失敗後重新載入清單，會用「顯示 N 項」蓋掉錯誤訊息，使用者看不到失敗。改為重新載入後再顯示結果並重跑通過。Chromium 截圖發現標記項目的「開啟會議」按鈕被擠到警告框下方，調整順序。
+
+驗證：`python -m unittest discover -s tests`（26 項）、`node --test tests/test_frontend.cjs`（17 項）、`node --check static/app.js` 通過；Playwright 操作完整流程無頁面錯誤。
+
+人工確認：需非作者組員（建議 B 負責人）審查。
+
+## 區域網路連線開關 `--lan`（2026-11-23 至 2026-11-25）
+
+使用者提示原文：
+1. 「add a switch to connect from local network instead of localhost (not default because currently no auth).」
+2. 「1. create a new branch for this feature and syncing (which will be implemented later) first, and write down what should be documented (refer to AI Usage Guidelines) 2. if possible, test whether `--lan` works as expected in CI」
+3. 「Iʼll manually push after syncing feature completes; related documents can be adjusted」
+4. 「Split local network support and syncing into two PRs」
+5. 「The sync commit will be rebased and partly rewritten after module D merged. Edit docs from the new branch that only contains local network support, then write PR description draft.」
+6. 「go ahead with the docs commit」
+
+採用：
+1. 原先建立 `feat/lan-sync` 分支，同時承載本功能與之後的同步功能；依第 4、5 點提示拆成兩個 PR，本功能改由只含 `--lan` 的 `feat/lan` 分支提出。
+2. `app.py`：新增 `--lan`（預設關閉）、`parse_args()` 與 `lan_ip()`；啟用時綁定 `0.0.0.0`，顯示區域網路網址與無驗證警告。啟動訊息改用實際連接埠，以支援 `--port 0`。
+3. `tests/test_lan.py`：檢查參數預設值；以子行程啟動真正的 `app.py`，驗證預設模式無法從區域網路 IP 連線、`--lan` 模式可連線，且帶區域網路 Origin 的 `POST /api/meetings` 回傳 201。若主機沒有非 loopback 的 IPv4 位址則略過。CI 既有的 `unittest discover` 步驟會自動執行，不需修改 workflow。
+4. 文件：README、`docs/meeting_input.md` 使用說明，`DECISIONS.md` 決策紀錄。
+
+修改：初版計畫沒有建立分支、AI 使用紀錄及 CI 測試；依第 2 點提示補上。依第 3 點提示，不由 AI 推送分支或建立 PR。依第 5 點提示，`DECISIONS.md` 與本紀錄改寫為只描述 `--lan`，並順帶移除 `docs/meeting_input.md` 中已過時的「未實作 AI 摘要」。
+未採用：預設開放 `0.0.0.0`、任意 `--host` 參數（理由見 `DECISIONS.md`）。
+驗證（2026-11-25，`feat/lan`）：`python -m unittest discover -s tests -v` 19 項通過，`test_lan` 的四項測試皆實際執行、未被略過；`node --check static/app.js` 與 `node --test tests/test_frontend.cjs` 13 項通過（本次未修改前端）。GitHub Actions 結果待推送後確認。
+尚待：依更新後的 AI_USAGE_GUIDELINES.md，作者在 PR 勾選已逐行閱讀並能自行說明，審查者確認 PR 中的修改說明與風險和實際差異相符；多裝置同步另開 PR。
+
+AI 工具：Claude Code（Claude Opus 5.5）。
+
+---
 
 ## 人工修改摘要清除過期警示的修正（2026-11-24）
 
