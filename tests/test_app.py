@@ -110,10 +110,95 @@ class MeetingAPI(unittest.TestCase):
                                      {'title': '標題', 'transcript': '內容'}, Origin='https://example.com')[0], 403)
 
     def test_ui_assets_are_served(self):
-        for path, expected in [('/', b'<!doctype html>'), ('/app.js', b'loadList'), ('/style.css', b':root')]:
+        for path, expected in [('/', b'<!doctype html>'), ('/app.js', b'renderList'), ('/style.css', b':root')]:
             with urlopen(self.base + path) as response:
                 self.assertEqual(response.status, 200)
                 self.assertIn(expected, response.read())
+
+
+    # --- Meeting list as the sync poll target ---
+
+    def poll(self, etag=None):
+        headers = {'If-None-Match': etag} if etag else {}
+        try:
+            response = urlopen(Request(self.base + '/api/meetings', headers=headers))
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, response.headers.get('ETag'), response.read()
+
+    def test_unchanged_list_returns_304(self):
+        self.create()
+        status, etag, body = self.poll()
+        self.assertEqual(status, 200)
+        self.assertTrue(etag)
+        status, again, body = self.poll(etag)
+        self.assertEqual((status, body), (304, b''))
+        self.assertEqual(again, etag)
+        # A list of tags, as browsers may send, also matches.
+        self.assertEqual(self.poll(f'"other", {etag}')[0], 304)
+        self.assertEqual(self.poll('"stale"')[0], 200)
+
+    def test_list_etag_changes_on_every_kind_of_change(self):
+        _, empty_tag, _ = self.poll()
+        meeting = self.create()                                     # added
+        _, tag1, _ = self.poll(empty_tag)
+        self.assertNotEqual(tag1, empty_tag)
+        path = f"/api/meetings/{meeting['id']}"
+        text = meeting['transcript']
+        updated = self.request(path, 'PUT', {'title': meeting['title'], 'transcript': text + '\n新增一行',
+                                             'revision': 1})[1]
+        status, tag2, _ = self.poll(tag1)                           # transcript line added
+        self.assertEqual(status, 200)
+        updated = self.request(path, 'PUT', {'title': meeting['title'], 'transcript': text.split('\n')[0],
+                                             'revision': updated['revision']})[1]
+        status, tag3, _ = self.poll(tag2)                           # line removed
+        self.assertEqual(status, 200)
+        self.request(path, 'DELETE', {'revision': updated['revision']})
+        status, tag5, body = self.poll(tag3)                        # meeting removed
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['meetings'], [])
+        self.assertEqual(len({empty_tag, tag1, tag2, tag3}), 4)
+        self.assertEqual(tag5, empty_tag)
+
+    # --- The open meeting's summary is polled by its content hash (summaries have no versions) ---
+
+    def poll_summary(self, meeting_id, etag=None):
+        headers = {'If-None-Match': etag} if etag else {}
+        try:
+            response = urlopen(Request(f'{self.base}/api/meetings/{meeting_id}/summary', headers=headers))
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, response.headers.get('ETag'), response.read()
+
+    def edit_summary(self, meeting_id, text):
+        return self.request(f'/api/meetings/{meeting_id}/summary', 'PUT',
+                            {'summary': text, 'decisions': ['決定'], 'action_items': []})
+
+    def test_summary_etag_is_its_content_hash(self):
+        meeting = self.create()
+        self.assertEqual(self.poll_summary(meeting['id'])[0], 404)
+        status, generated = self.request(f"/api/meetings/{meeting['id']}/summary", 'POST')
+        self.assertEqual(status, 201)
+        self.assertTrue(generated['hash'])
+        status, tag, body = self.poll_summary(meeting['id'])
+        self.assertEqual((status, tag), (200, f'"{generated["hash"]}"'))
+        self.assertEqual(self.poll_summary(meeting['id'], tag)[:2], (304, tag))
+        status, edited = self.edit_summary(meeting['id'], '人工修改的摘要')
+        self.assertEqual(status, 200)
+        self.assertNotEqual(edited['hash'], generated['hash'])
+        status, tag2, body = self.poll_summary(meeting['id'], tag)
+        self.assertEqual((status, tag2), (200, f'"{edited["hash"]}"'))
+        self.assertEqual(json.loads(body)['summary'], '人工修改的摘要')
+        # Saving the same content again keeps the hash, so other tabs see nothing new.
+        self.assertEqual(self.edit_summary(meeting['id'], '人工修改的摘要')[1]['hash'], edited['hash'])
+        self.assertEqual(self.poll_summary(meeting['id'], tag2)[0], 304)
+
+    def test_list_has_no_summary_fields(self):
+        self.create()
+        row = self.request('/api/meetings')[1]['meetings'][0]
+        self.assertEqual(set(row), {'id', 'title', 'revision', 'created_at', 'updated_at'})
 
 
 if __name__ == '__main__':
