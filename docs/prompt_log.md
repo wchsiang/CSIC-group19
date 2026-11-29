@@ -19,6 +19,56 @@ AI 建議與使用者決定：AI 比較「JSON 加 done 欄位」、「模型輸
 
 人工確認：需非作者組員（建議 B 負責人）審查。
 
+## 多裝置更新：輪詢與提示（2026-11-23 至 2026-11-29）
+
+AI 工具：Claude Code（Claude Opus 5.5）。使用者：jasony038。分支：`feat/remote-updates`（尚未推送）。輪詢、離線判定與寫入後更新清單的程式先在 `feat/lan-sync` 實作（提示 1～5），再依提示 6～7 拆成本 PR。
+
+使用者提示原文（依時間順序；核准提示一併列出）：
+1. 「Currently, the app only syncs when updating a record or hit the reload button. Propose: 1. When and how to sync 2. How to resolve conflict」
+2. 「why the offline indicator there?」
+3. 「amend commit 5 with the header change」
+4. 「fix meeting list not update immediately after local changes」
+5. 「go ahead with the fix commit」
+6. 「check whether the title + transcript syncing could be merged easily」
+7. 「Check for remote update + title and transcript syncing + summary syncing 3 PRs」
+8. 「PR 1 includes: - Connection status - Meeting list: - Check for title + transcript updates (not checking summary; current behavior) periodically and update the list on local or remote updates - Mark updated meetings blue - Title + transcript: - Showing that the meeting was updated, but not automatically applying - dirty: save as a new meeting or discard changes - not dirty: update (not showing diff) - Summary: - Check for updates by hashing Not includes: - Diffs and merging - Summary versioning」
+9. 「Why hashing: summary not versioned, and donʼt want to change db in this PR Not decided: whether to version summaries, or only hashing What will the blue mark and "· 其他裝置已更新" look like?」
+10. 「Blue bg only. Changing the position of list items is not good. But how to sort the meetings?」
+11. 「Leave it as a problem remaining」
+12. 「Bold text + single dot」
+13. 「Put the dot in the date line, bring back the blue background, and: 1. Not bolding 2. Bolding but not wrapping I choose 1 in this PR」
+14. 「Poll meeting summary separately」
+15. 「not spliting commits」
+16. 「go ahead with the sync commit」
+17. 「go ahead with the notices commit」
+18. 「go ahead with the docs commit」
+19. 「- Applying updates automatically is in the merging PR if we want that feature - Send expected hash value when updating summaries is an option (expected revision, expected hash, not checking)」
+20. 「D was merged」
+21. 「The problem will be solved in the summary merging commit」
+22. 「To-do status might not be checked by hashes, not decided」
+
+採用（各 commit）：
+1. `test: remote update notices, list marks, summary polling (failing)`：先提交會失敗的測試。
+2. `feat: ETag on meeting list and summary`：清單 ETag／304；摘要回應加上內容雜湊 `hash`，並作為 `GET /api/meetings/{id}/summary` 的 ETag（提示 8、9、14）。
+3. `feat: background sync and connection status`：每 3 秒輪詢、離線判定與退避、頁首連線狀態（提示 1～3），寫入後立即更新清單（提示 4）；移除不再使用的 `loadList()`。
+4. `feat: notices and list marks for remote changes`：開啟中的會議被更新或刪除時顯示提示、不自動套用；清單標示其他裝置的更新；開啟中會議的摘要另外輪詢（提示 8、13、14）。
+5. 文件：`DECISIONS.md`、README、`docs/meeting_input.md` 與本紀錄。
+6. `Merge branch 'main' into feat/remote-updates`（提示 20）：合併 D 模組後的 `main`。`hash` 移入 D 的 `_summary_response()`；D 原本在 `loadList()` 中呼叫的 `loadTodos()` 改由輪詢更新清單時呼叫；`style.css` 與前端測試兩邊都保留，並補回合併時遺失的 `});`。
+7. 文件（提示 21）：AI 發現合併後待辦狀態不在摘要雜湊內（勾選完成後雜湊不變），建議在本 PR 修正；依提示 21 不修正，記為限制，於摘要合併的 commit 處理；依提示 22，是否以雜湊偵測待辦狀態記為未決定，不預設做法。
+
+修改與未採用：
+- 提示 6、7 先以試驗分支確認拆分可行：沿用 `feat/lan-sync` 的輪詢與清單更新程式，移除三方合併（`static/merge.js`）與摘要版本號；沒有未儲存輸入時自動套用新版本的行為，依提示 8 改為只顯示提示。
+- AI 初版把摘要雜湊放在會議清單（`summary_hash`），並讓摘要變更也標示清單項目；提示 8 已說明清單不檢查摘要，依提示 14 改為只輪詢開啟中會議的摘要，清單只看 `revision`。
+- 清單標示：AI 初版為左側藍色邊條、淺藍底色與「· 其他裝置已更新」文字，文字在側欄中會從詞中斷行。依提示 10 改為只留底色，提示 12 改為加粗標題加圓點，加粗後長標題換行、改變項目高度；依提示 13 改為圓點放在日期行、保留底色且不加粗。「加粗但不換行」記為日後選項。
+- 清單排序：AI 比較了依最後更新、依建立時間、保留首次載入順序與依標題排序；依提示 11 不在本 PR 變更，記為尚待解決的問題。
+- AI 將提示 14 之前的「Split summary polling」理解為拆分 commit 並重做了前兩個 commit；依提示 15 改回不拆分，摘要部分併入相同 commit。
+- 摘要只用雜湊、不加版本號的理由與未決定事項依提示 9 記錄於 `DECISIONS.md`；依提示 19，未決定事項列出三個選項（預期 revision、預期 hash、不檢查），自動套用更新改列為留待合併 PR，而非未採用。
+
+驗證（2026-11-29，`feat/remote-updates`）：合併 `main` 後 `python -m unittest discover -s tests -v` 34 項、`node --test tests/test_frontend.cjs` 39 項通過；以暫存資料庫確認將待辦標為完成後摘要雜湊不變（上述限制）。合併前：`python -m unittest discover -s tests -v` 23 項通過；`node --check static/app.js` 通過；`node --test tests/test_frontend.cjs` 35 項通過。每個 commit 皆在乾淨的工作副本上執行測試：測試 commit 與伺服器 commit 時前端測試如預期失敗，同步 commit 時只剩提示、標示與摘要輪詢的 10 項失敗。另以暫存資料庫啟動 `app.py`，確認清單與摘要的 ETag 與 `hash`。清單標示的外觀以無頭 Chromium 截圖確認；完整操作尚未以瀏覽器或實體裝置驗證。GitHub Actions 結果待推送後確認。
+尚待：依 AI_USAGE_GUIDELINES.md，本 PR 涉及並行寫入的處理，需至少一位組員逐行審查；作者在 PR 勾選已逐行閱讀並能自行說明，審查者確認 PR 中的修改說明與風險和實際差異相符；瀏覽器與多台實體裝置的人工驗收；清單排序；摘要是否加入版本號；合併介面另開 PR（含偵測其他裝置的待辦狀態變更，是否用雜湊未決定）；待辦總覽只在會議清單變更時重新載入，其他裝置勾選完成不會即時反映。
+
+---
+
 ## 區域網路連線開關 `--lan`（2026-11-23 至 2026-11-25）
 
 使用者提示原文：

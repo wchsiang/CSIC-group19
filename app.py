@@ -1,5 +1,6 @@
 """A module: meeting text capture. Python standard library only."""
 import argparse
+import hashlib
 import json
 import re
 import socket
@@ -150,6 +151,7 @@ class Store:
 
     def _summary_response(self, db, row, meeting):
         data = dict(row)
+        data['hash'] = summary_hash(row)
         data['is_stale'] = (data['source_revision'] < meeting['revision'])
         data['decisions'] = json.loads(data['decisions'])
         data['action_items'] = [_item_response(r) for r in db.execute(
@@ -282,6 +284,13 @@ class Store:
             return self._summary_response(db, row, meeting)
 
 
+def summary_hash(row):
+    """Content hash of a stored summary. Summaries have no versions; the hash lets an open tab
+    poll for changes (as the ETag) without a database change."""
+    content = [row['source_revision'], row['summary'], row['decisions'], row['action_items'], row['provider']]
+    return hashlib.sha256(json.dumps(content, ensure_ascii=False).encode('utf-8')).hexdigest()[:16]
+
+
 class Conflict(Exception):
     pass
 
@@ -338,12 +347,19 @@ def _item_response(row, with_meeting=False):
 
 def handler_for(store):
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, status, data):
+        def reply(self, status, data, etag=None):
+            """etag: True derives the tag from the body; a string is used as the tag."""
             body = json.dumps(data, ensure_ascii=False).encode('utf-8')
+            tag = f'"{hashlib.sha256(body).hexdigest()[:32]}"' if etag is True else f'"{etag}"' if etag else None
+            if tag and tag in [t.strip() for t in self.headers.get('If-None-Match', '').split(',')]:
+                status, body = 304, b''
             self.send_response(status)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            if status != 304:
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
+            if tag:
+                self.send_header('ETag', tag)
             self.end_headers()
             self.wfile.write(body)
 
@@ -386,7 +402,8 @@ def handler_for(store):
                     return self.reply(400, {'error': str(error)})
                 return self.reply(200, {'items': items})
             if path == '/api/meetings':
-                return self.reply(200, {'meetings': store.list()})
+                # Polled by every open tab; the ETag lets unchanged polls return an empty 304.
+                return self.reply(200, {'meetings': store.list()}, etag=True)
             if path.startswith('/api/meetings/') and path.endswith('/summary'):
                 meeting_id = path.removeprefix('/api/meetings/').removesuffix('/summary')
                 meeting = store.get(meeting_id)
@@ -395,7 +412,8 @@ def handler_for(store):
                 summary = store.get_summary(meeting_id)
                 if not summary:
                     return self.reply(404, {'error': '此會議尚未產生 AI 摘要。'})
-                return self.reply(200, summary)
+                # Polled by the tab that has this meeting open; unchanged polls are an empty 304.
+                return self.reply(200, summary, etag=summary['hash'])
             if path.startswith('/api/meetings/'):
                 meeting = store.get(path.removeprefix('/api/meetings/'))
                 return self.reply(200, meeting) if meeting else self.reply(404, {'error': '找不到會議。'})
