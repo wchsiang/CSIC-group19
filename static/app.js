@@ -119,9 +119,7 @@ function render(meeting) {
 function mayLeave() {
   return !busy && (!dirty || window.confirm('有尚未儲存的內容，確定要離開這份輸入嗎？'));
 }
-async function loadList() {
-  try {
-    const { meetings } = await api('/api/meetings');
+function renderList(meetings) {
     $('meetings').replaceChildren();
     $('list-status').textContent = meetings.length ? `${meetings.length} 場會議` : '尚無會議，建立第一份紀錄。';
     for (const meeting of meetings) {
@@ -146,7 +144,6 @@ async function loadList() {
       };
       $('meetings').append(button);
     }
-  } catch (error) { $('list-status').textContent = `無法載入會議：${error.message}`; }
 }
 function setBusy(value) {
   busy = value;
@@ -175,7 +172,7 @@ async function saveMeeting(asCopy = false) {
     const cleared = pendingDraft || clearDraft();
     render(saved);
     if (cleared) status(asCopy ? '已另存為新會議，原會議未被修改。' : '已儲存。');
-    await loadList();
+    await syncAfterWrite();
   } catch (error) {
     if (current && !asCopy && (error.status === 409 || error.status === 404)) {
       $('conflict-panel').hidden = false;
@@ -203,11 +200,11 @@ $('delete').onclick = async () => {
     const cleared = clearDraft();
     render(null);
     if (cleared) status('已刪除會議。');
-    await loadList();
+    await syncAfterWrite();
     $('title').focus();
   } catch (error) {
     status(error.message, true);
-    if (error.status === 404 || error.status === 409) await loadList();
+    if (error.status === 404 || error.status === 409) await syncAfterWrite();
   } finally { setBusy(false); }
 };
 $('reload-latest').onclick = async () => {
@@ -236,7 +233,7 @@ $('download').onclick = () => {
   status('已請求下載目前文字，請確認瀏覽器下載結果；此操作不會儲存到會議資料庫。');
 };
 $('new').onclick = () => { if (mayLeave()) { render(null); status(''); $('title').focus(); } };
-$('refresh').onclick = loadList;
+$('refresh').onclick = () => syncNow();
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
 $('keep-draft').onchange = () => {
   if ($('keep-draft').checked) saveDraft();
@@ -507,6 +504,7 @@ $('generate-summary').onclick = async () => {
     });
     renderSummary(summary);
     status(`已完成 AI 會議整理（${summary.provider || providerLabel}）。`);
+    syncAfterWrite();
   } catch (error) {
     status(error.message, true);
   } finally {
@@ -622,6 +620,7 @@ $('save-summary-edit').onclick = async () => {
     });
     renderSummary(updated);
     status('已成功儲存人工微調的會議摘要與待辦事項。');
+    syncAfterWrite();
   } catch (error) {
     status(error.message, true);
   } finally {
@@ -629,5 +628,97 @@ $('save-summary-edit').onclick = async () => {
   }
 };
 
+
+// --- Multi-device sync ---------------------------------------------------------------
+// Poll the meeting list (cheap: unchanged polls are an empty 304) so it follows changes made
+// on other devices.
+const SYNC_TIMEOUT_MS = 5000;
+const SYNC_DELAYS_MS = [3000, 3000, 6000, 12000, 30000]; // indexed by consecutive failures
+const OFFLINE_AFTER_FAILURES = 2;
+const sync = {etag: null, timer: null, timeout: null, inFlight: null, failures: 0, offline: false, lastSync: null};
+
+function syncDelay() { return SYNC_DELAYS_MS[Math.min(sync.failures, SYNC_DELAYS_MS.length - 1)]; }
+function syncHidden() { return document.visibilityState === 'hidden'; }
+function scheduleSync() {
+  window.clearTimeout(sync.timer);
+  sync.timer = syncHidden() ? null : window.setTimeout(poll, syncDelay());
+}
+function syncNow() {
+  window.clearTimeout(sync.timer);
+  sync.timer = null;
+  return poll();
+}
+// After this tab's own write: refresh the list although the write still holds `busy`, and never
+// settle for a poll that started before the write, since its list may predate it.
+function syncAfterWrite() {
+  window.clearTimeout(sync.timer);
+  sync.timer = null;
+  const run = () => poll({force: true});
+  return sync.inFlight ? sync.inFlight.then(run) : run();
+}
+function renderSyncStatus() {
+  const time = sync.lastSync ? sync.lastSync.toLocaleTimeString() : null;
+  $('sync-status').dataset.offline = String(sync.offline);
+  $('sync-label').textContent = sync.offline ? '離線' : '已同步';
+  $('sync-time').textContent = sync.offline ? ` · ${time ? `最後同步 ${time}` : '尚未同步'}` : '';
+  $('sync-status').title = time ? `最後同步 ${time}` : '';
+  $('offline-hint').hidden = !sync.offline;
+}
+function syncSucceeded() {
+  sync.failures = 0;
+  sync.offline = false;
+  sync.lastSync = new Date();
+  renderSyncStatus();
+}
+function syncFailed() {
+  sync.failures++;
+  if (sync.failures >= OFFLINE_AFTER_FAILURES) sync.offline = true;
+  renderSyncStatus();
+}
+function poll({force = false} = {}) {
+  if (sync.inFlight) return sync.inFlight;
+  if (busy && !force) { scheduleSync(); return Promise.resolve(); }
+  sync.inFlight = (async () => {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    sync.timeout = controller ? window.setTimeout(() => controller.abort(), SYNC_TIMEOUT_MS) : null;
+    try {
+      const response = await fetch('/api/meetings', {
+        headers: sync.etag ? {'If-None-Match': sync.etag} : {},
+        signal: controller?.signal,
+      });
+      if (response.status >= 500) throw new Error(`server error ${response.status}`);
+      if (response.status === 304) syncSucceeded();
+      else {
+        const body = await response.json();
+        if (!response.ok) {
+          // A 4xx is a bug, not a connectivity problem: report it without going offline.
+          $('list-status').textContent = `無法載入會議：${body.error || response.status}`;
+          return;
+        }
+        sync.etag = response.headers?.get?.('ETag') || null;
+        syncSucceeded();
+        renderList(body.meetings);
+      }
+    } catch { syncFailed(); }
+    finally {
+      window.clearTimeout(sync.timeout);
+      sync.inFlight = null;
+      scheduleSync();
+    }
+  })();
+  return sync.inFlight;
+}
+function startSync() {
+  document.addEventListener('visibilitychange', () => {
+    if (syncHidden()) { window.clearTimeout(sync.timer); sync.timer = null; }
+    else return syncNow();
+  });
+  window.addEventListener('focus', () => syncNow());
+  window.addEventListener('online', () => syncNow());
+  window.addEventListener('offline', () => { sync.offline = true; renderSyncStatus(); });
+  renderSyncStatus();
+  return syncNow();
+}
+
 readDraft(true);
-loadList();
+startSync();

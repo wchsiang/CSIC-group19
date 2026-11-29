@@ -11,7 +11,10 @@
     <strong>會議筆記</strong>
     <span>CSIC · GROUP 19</span>
   </div>
-  <button id="open-settings" type="button" class="settings-btn" title="設定 AI 模型與 API Key">⚙️ AI 模型設定</button>
+  <div class="header-actions">
+    <p id="sync-status" class="sync-status" role="status" data-offline="false"><span id="sync-label"></span><span id="sync-time" class="sync-time"></span></p>
+    <button id="open-settings" type="button" class="settings-btn" title="設定 AI 模型與 API Key" aria-label="AI 模型設定">⚙️<span class="settings-label"> AI 模型設定</span></button>
+  </div>
 </header>
 <main>
   <aside><div class="aside-heading"><h2>已儲存的會議</h2><button id="refresh" type="button">重新整理</button></div>
@@ -35,6 +38,7 @@
       <label class="draft-option"><input id="keep-draft" type="checkbox"> 在此瀏覽器保留未儲存草稿</label>
       <p class="hint">草稿依會議保存在此瀏覽器。重新開啟該會議即可恢復。共用電腦使用完畢請清除草稿。</p>
       <div class="actions"><button id="save" class="primary" type="submit">儲存會議</button><button id="delete" type="button" hidden>刪除會議紀錄</button><span id="status" role="status" aria-live="polite"></span></div>
+      <p id="offline-hint" class="offline-hint" hidden>目前離線，儲存可能失敗；內容仍保留在表單中。</p>
       <div id="conflict-panel" hidden role="region" aria-label="處理版本衝突">
         <p>此會議已被更新或刪除。你可以另存新會議，或下載目前文字備份。</p>
         <button id="save-copy" type="button">另存為新會議</button>
