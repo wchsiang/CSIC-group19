@@ -260,3 +260,92 @@ test('dismissing a flagged to-do requires confirmation', async () => {
   await context.dismissTodo(todos[2]);
   assert.equal(deletes, 1);
 });
+
+// Module C: collaboration, shared confirmation, sync & confirmed filter
+test('member identity saves to localStorage only when applied and joins meeting', async () => {
+  const {element: e, context, storage} = browser();
+  assert.equal(storage.size, 0);
+  e('member-name-input').value = '小明';
+  e('save-member-btn').onclick();
+  assert.equal(storage.get('csic19.member.v1'), '小明');
+
+  let joinedPayload = null;
+  context.fetch = async (url, options) => {
+    if (url === '/api/meetings/m1/participants' && options?.method === 'POST') {
+      joinedPayload = JSON.parse(options.body);
+      return {ok: true, json: async () => ({
+        meeting_id: 'm1', meeting_revision: 1, summary_revision: 1,
+        participants: [{member_name: '小明', role: 'host'}],
+        confirmations: [],
+        consensus: {status: 'unconfirmed', confirmed_count: 0, required_count: 2, is_confirmed: false},
+      })};
+    }
+    return {ok: true, json: async () => ({meetings: []})};
+  };
+  vm.runInContext("current = {id: 'm1', revision: 1, updated_at: '2026-12-15T00:00:00Z'}", context);
+  await e('join-meeting').onclick();
+  assert.deepEqual(joinedPayload, {member_name: '小明'});
+  assert.match(e('consensus-badge').textContent, /等待共同確認/);
+  assert.match(e('collab-status').textContent, /已加入/);
+});
+
+test('confirming summary sends summary_revision and updates consensus badge', async () => {
+  const {element: e, context} = browser();
+  e('member-name-input').value = '小華';
+  e('confirm-note').value = '同意分工';
+  let sent = null;
+  context.fetch = async (url, options) => {
+    if (url === '/api/meetings/m1/confirmations') {
+      sent = JSON.parse(options.body);
+      return {ok: true, json: async () => ({
+        meeting_id: 'm1', meeting_revision: 1, summary_revision: 2,
+        participants: [{member_name: '小明', role: 'host'}, {member_name: '小華', role: 'member'}],
+        confirmations: [
+          {member_name: '小明', summary_revision: 2, status: 'confirmed', is_outdated: false, confirmed_at: '2026-12-15T00:00:00Z'},
+          {member_name: '小華', summary_revision: 2, status: 'confirmed', note: '同意分工', is_outdated: false, confirmed_at: '2026-12-15T00:01:00Z'},
+        ],
+        consensus: {status: 'confirmed', confirmed_count: 2, required_count: 2, is_confirmed: true},
+      })};
+    }
+    return {ok: true, json: async () => ({items: []})};
+  };
+  vm.runInContext("current = {id: 'm1', revision: 1}; currentSummary = {summary_revision: 2};", context);
+  await e('confirm-summary').onclick();
+  assert.deepEqual(sent, {member_name: '小華', summary_revision: 2, status: 'confirmed', note: '同意分工'});
+  assert.match(e('consensus-badge').textContent, /雙人已共同確認/);
+  assert.equal(e('revoke-confirmation').hidden, false);
+});
+
+test('sync warns without overwriting unsaved edits and reloads when clean', async () => {
+  const {element: e, context} = browser();
+  vm.runInContext("current = {id: 'm1', revision: 1, title: 'T', transcript: '本地未存', updated_at: '2026-12-15T00:00:00Z'}; currentSummary = {summary_revision: 1}; dirty = true;", context);
+  e('transcript').value = '本地未存';
+  context.fetch = async (url) => {
+    if (url === '/api/meetings/m1/collaboration') {
+      return {ok: true, json: async () => ({
+        meeting_id: 'm1', meeting_revision: 2, summary_revision: 1,
+        participants: [], confirmations: [],
+        consensus: {status: 'stale', confirmed_count: 0, required_count: 2, is_confirmed: false},
+      })};
+    }
+    return {ok: true, json: async () => ({id: 'm1', revision: 2, title: 'T', transcript: '遠端新版', updated_at: '2026-12-15T00:02:00Z'})};
+  };
+  await context.syncMeetingState(false);
+  assert.equal(e('transcript').value, '本地未存');
+  assert.equal(e('collab-status').dataset.error, 'true');
+
+  vm.runInContext('dirty = false;', context);
+  await context.syncMeetingState(false);
+  assert.equal(e('transcript').value, '遠端新版');
+  assert.match(e('collab-status').textContent, /已同步/);
+});
+
+test('to-do filter supports onlyConfirmed option', () => {
+  const {context} = browser();
+  const sample = [
+    {...todos[0], meeting_confirmed: true},
+    {...todos[2], meeting_confirmed: false},
+  ];
+  const ids = [...context.filterTodos(sample, {onlyConfirmed: true})].map(i => i.id);
+  assert.deepEqual(ids, ['a']);
+});

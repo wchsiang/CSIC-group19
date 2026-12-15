@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from summarizer import analyze_transcript, test_llm_connection
 
 ROOT = Path(__file__).resolve().parent
@@ -38,6 +38,32 @@ class Store:
                 db.execute("ALTER TABLE summaries ADD COLUMN provider TEXT DEFAULT 'heuristic'")
             except sqlite3.OperationalError:
                 pass
+            try:
+                db.execute('ALTER TABLE summaries ADD COLUMN summary_revision INTEGER NOT NULL DEFAULT 1')
+            except sqlite3.OperationalError:
+                pass
+            try:
+                db.execute('ALTER TABLE summaries ADD COLUMN updated_by TEXT')
+            except sqlite3.OperationalError:
+                pass
+            # Module C: meeting participants and shared summary confirmations.
+            db.execute('''CREATE TABLE IF NOT EXISTS meeting_participants (
+                meeting_id TEXT NOT NULL,
+                member_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                joined_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                PRIMARY KEY (meeting_id, member_name),
+                FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS summary_confirmations (
+                meeting_id TEXT NOT NULL,
+                member_name TEXT NOT NULL,
+                summary_revision INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'confirmed',
+                note TEXT,
+                confirmed_at TEXT NOT NULL,
+                PRIMARY KEY (meeting_id, member_name),
+                FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE)''')
             # Module D: to-dos get stable ids so status survives summary regeneration.
             db.execute('''CREATE TABLE IF NOT EXISTS action_items (
                 id TEXT PRIMARY KEY,
@@ -124,15 +150,24 @@ class Store:
             row = db.execute('SELECT * FROM meetings WHERE id=?', (meeting_id,)).fetchone()
             return dict(row)
 
-    def delete(self, meeting_id, data):
+    def delete(self, meeting_id, data, acting_member=None):
         revision = data.get('revision') if isinstance(data, dict) else None
         if type(revision) is not int or revision < 1:
             raise ValueError('刪除會議時需提供正確的 revision。')
+        actor = _clean_member_name(acting_member) if acting_member else None
         with self.connect() as db:
+            if actor:
+                participants = db.execute(
+                    'SELECT member_name, role FROM meeting_participants WHERE meeting_id=?',
+                    (meeting_id,)).fetchall()
+                if participants and not any(r['member_name'] == actor and r['role'] == 'host' for r in participants):
+                    raise PermissionError('只有會議主持人可以刪除此會議。')
             result = db.execute('DELETE FROM meetings WHERE id=? AND revision=?', (meeting_id, revision))
             if result.rowcount:
                 db.execute('DELETE FROM summaries WHERE meeting_id=?', (meeting_id,))
                 db.execute('DELETE FROM action_items WHERE meeting_id=?', (meeting_id,))
+                db.execute('DELETE FROM meeting_participants WHERE meeting_id=?', (meeting_id,))
+                db.execute('DELETE FROM summary_confirmations WHERE meeting_id=?', (meeting_id,))
                 return
             if db.execute('SELECT 1 FROM meetings WHERE id=?', (meeting_id,)).fetchone():
                 raise Conflict('此會議已被更新。請載入最新版後再確認是否刪除。')
@@ -151,12 +186,223 @@ class Store:
     def _summary_response(self, db, row, meeting):
         data = dict(row)
         data['is_stale'] = (data['source_revision'] < meeting['revision'])
+        data['summary_revision'] = data.get('summary_revision') or 1
+        data['updated_by'] = data.get('updated_by')
         data['decisions'] = json.loads(data['decisions'])
         data['action_items'] = [_item_response(r) for r in db.execute(
             'SELECT * FROM action_items WHERE meeting_id=? ORDER BY position, created_at',
             (data['meeting_id'],))]
         data['provider'] = data.get('provider') or 'heuristic'
+        data['collaboration'] = self._collaboration_payload(db, data['meeting_id'], meeting, row)
         return data
+
+    def _collaboration_payload(self, db, meeting_id, meeting, summary_row):
+        participants = [dict(r) for r in db.execute(
+            'SELECT member_name, role, joined_at, last_seen_at FROM meeting_participants WHERE meeting_id=? ORDER BY joined_at, member_name',
+            (meeting_id,))]
+        summary_rev = (summary_row['summary_revision'] or 1) if summary_row else None
+        is_stale = bool(summary_row and summary_row['source_revision'] < meeting['revision'])
+        raw_confirmations = [dict(r) for r in db.execute(
+            'SELECT member_name, summary_revision, status, note, confirmed_at FROM summary_confirmations WHERE meeting_id=? ORDER BY confirmed_at, member_name',
+            (meeting_id,))]
+        confirmations = []
+        confirmed_members = []
+        needs_revision_members = []
+        for row in raw_confirmations:
+            is_outdated = (summary_rev is None) or (row['summary_revision'] != summary_rev)
+            item = {**row, 'is_outdated': is_outdated}
+            confirmations.append(item)
+            if not is_outdated:
+                if row['status'] == 'confirmed':
+                    confirmed_members.append(row['member_name'])
+                elif row['status'] == 'needs_revision':
+                    needs_revision_members.append(row['member_name'])
+
+        if summary_row is None:
+            consensus_status = 'no_summary'
+            is_confirmed = False
+        elif needs_revision_members:
+            consensus_status = 'needs_revision'
+            is_confirmed = False
+        elif is_stale:
+            consensus_status = 'stale'
+            is_confirmed = False
+        elif len(confirmed_members) >= REQUIRED_CONFIRMATIONS:
+            consensus_status = 'confirmed'
+            is_confirmed = True
+        else:
+            consensus_status = 'unconfirmed'
+            is_confirmed = False
+
+        return {
+            'meeting_id': meeting_id,
+            'meeting_revision': meeting['revision'],
+            'summary_revision': summary_rev,
+            'summary_stale': is_stale,
+            'updated_by': summary_row['updated_by'] if summary_row else None,
+            'participants': participants,
+            'confirmations': confirmations,
+            'consensus': {
+                'status': consensus_status,
+                'confirmed_count': len(confirmed_members),
+                'required_count': REQUIRED_CONFIRMATIONS,
+                'confirmed_members': confirmed_members,
+                'needs_revision_members': needs_revision_members,
+                'is_confirmed': is_confirmed,
+            },
+        }
+
+    def get_collaboration(self, meeting_id):
+        with self.connect() as db:
+            meeting = db.execute('SELECT * FROM meetings WHERE id=?', (meeting_id,)).fetchone()
+            if not meeting:
+                raise KeyError(meeting_id)
+            summary_row = db.execute('SELECT * FROM summaries WHERE meeting_id=?', (meeting_id,)).fetchone()
+            return self._collaboration_payload(db, meeting_id, meeting, summary_row)
+
+    def join_meeting(self, meeting_id, data):
+        if not isinstance(data, dict):
+            raise ValueError('請提供 JSON 物件。')
+        member_name = _clean_member_name(data.get('member_name'))
+        requested_role = data.get('role')
+        if requested_role is not None and requested_role not in PARTICIPANT_ROLES:
+            raise ValueError('role 只能是 host 或 member。')
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as db:
+            meeting = db.execute('SELECT * FROM meetings WHERE id=?', (meeting_id,)).fetchone()
+            if not meeting:
+                raise KeyError(meeting_id)
+            existing = db.execute(
+                'SELECT role FROM meeting_participants WHERE meeting_id=? AND member_name=?',
+                (meeting_id, member_name)).fetchone()
+            if existing:
+                role = requested_role or existing['role']
+                db.execute(
+                    'UPDATE meeting_participants SET role=?, last_seen_at=? WHERE meeting_id=? AND member_name=?',
+                    (role, now, meeting_id, member_name))
+            else:
+                has_host = db.execute(
+                    "SELECT 1 FROM meeting_participants WHERE meeting_id=? AND role='host'",
+                    (meeting_id,)).fetchone()
+                role = requested_role or ('member' if has_host else 'host')
+                db.execute(
+                    '''INSERT INTO meeting_participants (meeting_id, member_name, role, joined_at, last_seen_at)
+                       VALUES (?, ?, ?, ?, ?)''',
+                    (meeting_id, member_name, role, now, now))
+            summary_row = db.execute('SELECT * FROM summaries WHERE meeting_id=?', (meeting_id,)).fetchone()
+            return self._collaboration_payload(db, meeting_id, meeting, summary_row)
+
+    def leave_meeting(self, meeting_id, target_member, acting_member=None):
+        target = _clean_member_name(target_member)
+        actor = _clean_member_name(acting_member) if acting_member else None
+        with self.connect() as db:
+            meeting = db.execute('SELECT * FROM meetings WHERE id=?', (meeting_id,)).fetchone()
+            if not meeting:
+                raise KeyError(meeting_id)
+            if actor and actor != target:
+                actor_row = db.execute(
+                    'SELECT role FROM meeting_participants WHERE meeting_id=? AND member_name=?',
+                    (meeting_id, actor)).fetchone()
+                if not actor_row or actor_row['role'] != 'host':
+                    raise PermissionError('只有本人或會議主持人可以移除其他成員。')
+            target_row = db.execute(
+                'SELECT role FROM meeting_participants WHERE meeting_id=? AND member_name=?',
+                (meeting_id, target)).fetchone()
+            if not target_row:
+                raise KeyError(target)
+            db.execute('DELETE FROM meeting_participants WHERE meeting_id=? AND member_name=?',
+                       (meeting_id, target))
+            if target_row['role'] == 'host':
+                next_host = db.execute(
+                    'SELECT member_name FROM meeting_participants WHERE meeting_id=? ORDER BY joined_at, member_name LIMIT 1',
+                    (meeting_id,)).fetchone()
+                if next_host:
+                    db.execute(
+                        "UPDATE meeting_participants SET role='host' WHERE meeting_id=? AND member_name=?",
+                        (meeting_id, next_host['member_name']))
+            summary_row = db.execute('SELECT * FROM summaries WHERE meeting_id=?', (meeting_id,)).fetchone()
+            return self._collaboration_payload(db, meeting_id, meeting, summary_row)
+
+    def confirm_summary(self, meeting_id, data):
+        if not isinstance(data, dict):
+            raise ValueError('請提供 JSON 物件。')
+        member_name = _clean_member_name(data.get('member_name'))
+        status = data.get('status', 'confirmed')
+        if status not in CONFIRMATION_STATUSES:
+            raise ValueError('確認狀態只能是 confirmed 或 needs_revision。')
+        note = data.get('note')
+        if note is not None:
+            if not isinstance(note, str):
+                raise ValueError('備註必須為文字。')
+            note = note.strip() or None
+            if note and len(note) > 200:
+                raise ValueError('備註最多 200 字。')
+        expected_rev = data.get('summary_revision')
+        if expected_rev is not None and (type(expected_rev) is not int or expected_rev < 1):
+            raise ValueError('summary_revision 格式不正確。')
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self.connect() as db:
+            meeting = db.execute('SELECT * FROM meetings WHERE id=?', (meeting_id,)).fetchone()
+            if not meeting:
+                raise KeyError(meeting_id)
+            summary_row = db.execute('SELECT * FROM summaries WHERE meeting_id=?', (meeting_id,)).fetchone()
+            if not summary_row:
+                raise LookupError('此會議尚未產生 AI 摘要，無法進行共同確認。')
+            curr_rev = summary_row['summary_revision'] or 1
+            if expected_rev is not None and expected_rev != curr_rev:
+                raise Conflict('整理結果已更新，請先檢視最新版後再送出確認。')
+            if status == 'confirmed' and summary_row['source_revision'] < meeting['revision']:
+                raise Conflict('會議原文已更新，請先重新產生或同步摘要後再確認。')
+
+            existing_participant = db.execute(
+                'SELECT 1 FROM meeting_participants WHERE meeting_id=? AND member_name=?',
+                (meeting_id, member_name)).fetchone()
+            if existing_participant:
+                db.execute(
+                    'UPDATE meeting_participants SET last_seen_at=? WHERE meeting_id=? AND member_name=?',
+                    (now, meeting_id, member_name))
+            else:
+                has_host = db.execute(
+                    "SELECT 1 FROM meeting_participants WHERE meeting_id=? AND role='host'",
+                    (meeting_id,)).fetchone()
+                role = 'member' if has_host else 'host'
+                db.execute(
+                    '''INSERT INTO meeting_participants (meeting_id, member_name, role, joined_at, last_seen_at)
+                       VALUES (?, ?, ?, ?, ?)''',
+                    (meeting_id, member_name, role, now, now))
+
+            db.execute('''INSERT INTO summary_confirmations
+                (meeting_id, member_name, summary_revision, status, note, confirmed_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(meeting_id, member_name) DO UPDATE SET
+                    summary_revision=excluded.summary_revision,
+                    status=excluded.status,
+                    note=excluded.note,
+                    confirmed_at=excluded.confirmed_at''',
+                (meeting_id, member_name, curr_rev, status, note, now))
+            return self._collaboration_payload(db, meeting_id, meeting, summary_row)
+
+    def revoke_confirmation(self, meeting_id, target_member, acting_member=None):
+        target = _clean_member_name(target_member)
+        actor = _clean_member_name(acting_member) if acting_member else None
+        with self.connect() as db:
+            meeting = db.execute('SELECT * FROM meetings WHERE id=?', (meeting_id,)).fetchone()
+            if not meeting:
+                raise KeyError(meeting_id)
+            if actor and actor != target:
+                actor_row = db.execute(
+                    'SELECT role FROM meeting_participants WHERE meeting_id=? AND member_name=?',
+                    (meeting_id, actor)).fetchone()
+                if not actor_row or actor_row['role'] != 'host':
+                    raise PermissionError('只有本人或會議主持人可以撤回其他成員的確認。')
+            result = db.execute(
+                'DELETE FROM summary_confirmations WHERE meeting_id=? AND member_name=?',
+                (meeting_id, target))
+            if not result.rowcount:
+                raise KeyError(target)
+            summary_row = db.execute('SELECT * FROM summaries WHERE meeting_id=?', (meeting_id,)).fetchone()
+            return self._collaboration_payload(db, meeting_id, meeting, summary_row)
 
     def _reconcile_action_items(self, db, meeting_id, new_items, manual, now):
         """Merge a freshly generated or edited list into stored to-dos.
@@ -197,7 +443,9 @@ class Store:
                 db.execute('UPDATE action_items SET missing_from_source=1, updated_at=? WHERE id=?',
                            (now, row['id']))
 
-    def list_action_items(self, assignee=None, status=None):
+    def list_action_items(self, assignee=None, status=None, confirmed=None):
+        if confirmed is not None and confirmed not in ('true', 'false'):
+            raise ValueError('confirmed 只能是 true 或 false。')
         query = '''SELECT a.*, m.title AS meeting_title,
                 (s.source_revision < m.revision) AS summary_stale
             FROM action_items a
@@ -216,7 +464,52 @@ class Store:
             query += ' WHERE ' + ' AND '.join(clauses)
         query += " ORDER BY a.status = 'done', m.updated_at DESC, a.position, a.created_at"
         with self.connect() as db:
-            return [_item_response(row, with_meeting=True) for row in db.execute(query, params)]
+            rows = db.execute(query, params).fetchall()
+            consensus_map = self._consensus_map(db, {row['meeting_id'] for row in rows})
+            items = []
+            for row in rows:
+                info = consensus_map.get(row['meeting_id'], _EMPTY_CONSENSUS)
+                item = _item_response(row, with_meeting=True, consensus=info)
+                if confirmed == 'true' and not item['meeting_confirmed']:
+                    continue
+                if confirmed == 'false' and item['meeting_confirmed']:
+                    continue
+                items.append(item)
+            return items
+
+    def _consensus_map(self, db, meeting_ids):
+        if not meeting_ids:
+            return {}
+        placeholders = ','.join('?' for _ in meeting_ids)
+        ids = tuple(meeting_ids)
+        meetings = {r['id']: r['revision'] for r in db.execute(
+            f'SELECT id, revision FROM meetings WHERE id IN ({placeholders})', ids)}
+        summaries = {r['meeting_id']: r for r in db.execute(
+            f'SELECT meeting_id, source_revision, summary_revision FROM summaries WHERE meeting_id IN ({placeholders})', ids)}
+        conf_rows = {}
+        for r in db.execute(
+            f'''SELECT meeting_id, member_name, summary_revision, status
+                FROM summary_confirmations WHERE meeting_id IN ({placeholders})
+                ORDER BY confirmed_at, member_name''', ids):
+            conf_rows.setdefault(r['meeting_id'], []).append(r)
+
+        result = {}
+        for mid in ids:
+            s = summaries.get(mid)
+            if not s or mid not in meetings:
+                result[mid] = _EMPTY_CONSENSUS
+                continue
+            curr_rev = s['summary_revision'] or 1
+            is_stale = s['source_revision'] < meetings[mid]
+            active = [r for r in conf_rows.get(mid, []) if r['summary_revision'] == curr_rev]
+            confirmed_by = [r['member_name'] for r in active if r['status'] == 'confirmed']
+            has_needs_revision = any(r['status'] == 'needs_revision' for r in active)
+            result[mid] = {
+                'meeting_confirmed': (not is_stale and not has_needs_revision and len(confirmed_by) >= REQUIRED_CONFIRMATIONS),
+                'confirmed_count': len(confirmed_by),
+                'confirmed_by': confirmed_by,
+            }
+        return result
 
     def update_action_item(self, item_id, data):
         if not isinstance(data, dict):
@@ -246,26 +539,49 @@ class Store:
             if not db.execute('DELETE FROM action_items WHERE id=?', (item_id,)).rowcount:
                 raise KeyError(item_id)
 
-    def save_summary(self, meeting_id, source_revision, summary, decisions, action_items, provider='heuristic', manual=False):
+    def save_summary(self, meeting_id, source_revision, summary, decisions, action_items,
+                     provider='heuristic', manual=False, expected_summary_revision=None, updated_by=None):
         if not isinstance(summary, str) or not summary.strip():
             raise ValueError('摘要內容不能為空。')
         if not isinstance(decisions, list):
             raise ValueError('決策事項需為列表。')
         if not isinstance(action_items, list):
             raise ValueError('行動項目需為列表。')
+        if expected_summary_revision is not None and (
+                type(expected_summary_revision) is not int or expected_summary_revision < 1):
+            raise ValueError('summary_revision 格式不正確。')
+        actor = _clean_member_name(updated_by) if updated_by else None
         now = datetime.now(timezone.utc).isoformat()
         with self.connect() as db:
             meeting = db.execute('SELECT revision FROM meetings WHERE id=?', (meeting_id,)).fetchone()
             if not meeting:
                 raise KeyError(meeting_id)
-            db.execute('''INSERT INTO summaries (meeting_id, source_revision, summary, decisions, action_items, provider, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            if actor and manual:
+                participants = db.execute(
+                    'SELECT member_name FROM meeting_participants WHERE meeting_id=?',
+                    (meeting_id,)).fetchall()
+                if participants and not any(r['member_name'] == actor for r in participants):
+                    raise PermissionError('請先加入此會議，再編輯整理結果。')
+            existing = db.execute(
+                'SELECT summary_revision FROM summaries WHERE meeting_id=?',
+                (meeting_id,)).fetchone()
+            curr_rev = (existing['summary_revision'] or 1) if existing else None
+            if expected_summary_revision is not None:
+                if curr_rev is None or curr_rev != expected_summary_revision:
+                    raise Conflict('整理結果已被其他成員更新，請重新載入最新版後再儲存。')
+            next_rev = (curr_rev + 1) if curr_rev is not None else 1
+            db.execute('''INSERT INTO summaries
+                (meeting_id, source_revision, summary, decisions, action_items, provider,
+                 summary_revision, updated_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(meeting_id) DO UPDATE SET
                     source_revision=excluded.source_revision,
                     summary=excluded.summary,
                     decisions=excluded.decisions,
                     action_items=excluded.action_items,
                     provider=excluded.provider,
+                    summary_revision=excluded.summary_revision,
+                    updated_by=excluded.updated_by,
                     updated_at=excluded.updated_at
             ''', (
                 meeting_id,
@@ -274,6 +590,8 @@ class Store:
                 json.dumps(decisions, ensure_ascii=False),
                 json.dumps(action_items, ensure_ascii=False),
                 provider,
+                next_rev,
+                actor,
                 now,
                 now
             ))
@@ -286,8 +604,29 @@ class Conflict(Exception):
     pass
 
 
+class _MediaTypeError(Exception):
+    pass
+
+
+class _PayloadSizeError(Exception):
+    pass
+
+
 ACTION_STATUSES = ('open', 'done')
+CONFIRMATION_STATUSES = ('confirmed', 'needs_revision')
+PARTICIPANT_ROLES = ('host', 'member')
+REQUIRED_CONFIRMATIONS = 2
 MATCH_THRESHOLD = 0.6
+_EMPTY_CONSENSUS = {'meeting_confirmed': False, 'confirmed_count': 0, 'confirmed_by': []}
+
+
+def _clean_member_name(name):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError('成員名稱不能為空。')
+    cleaned = name.strip()
+    if len(cleaned) > 40:
+        raise ValueError('成員名稱最多 40 字。')
+    return cleaned
 
 
 def _clean_items(items):
@@ -326,14 +665,33 @@ def _find_match(item, unclaimed):
     return best
 
 
-def _item_response(row, with_meeting=False):
+def _item_response(row, with_meeting=False, consensus=None):
     data = {key: row[key] for key in ('id', 'meeting_id', 'assignee', 'task', 'due', 'status',
                                       'origin', 'done_at', 'created_at', 'updated_at')}
     data['missing_from_source'] = bool(row['missing_from_source'])
     if with_meeting:
         data['meeting_title'] = row['meeting_title']
         data['summary_stale'] = bool(row['summary_stale'])
+        info = consensus or _EMPTY_CONSENSUS
+        data['meeting_confirmed'] = info['meeting_confirmed']
+        data['confirmed_count'] = info['confirmed_count']
+        data['confirmed_by'] = list(info['confirmed_by'])
     return data
+
+
+def _parse_meeting_subpath(path):
+    """Parse /api/meetings/{id}[/resource[/sub]] into (meeting_id, resource, sub)."""
+    if not path.startswith('/api/meetings/'):
+        return None, None, None
+    rest = path.removeprefix('/api/meetings/')
+    parts = rest.split('/')
+    if len(parts) == 1 and parts[0]:
+        return parts[0], None, None
+    if len(parts) == 2 and parts[0] and parts[1] in ('summary', 'collaboration', 'participants', 'confirmations'):
+        return parts[0], parts[1], None
+    if len(parts) == 3 and parts[0] and parts[1] in ('participants', 'confirmations') and parts[2]:
+        return parts[0], parts[1], unquote(parts[2])
+    return '', None, None
 
 
 def handler_for(store):
@@ -374,6 +732,29 @@ def handler_for(store):
             except (ValueError, UnicodeDecodeError) as error:
                 return self.reply(400, {'error': str(error)})
 
+        def _acting_member(self, data=None):
+            header = self.headers.get('X-Member-Name')
+            if header:
+                return unquote(header).strip() or None
+            if isinstance(data, dict):
+                raw = data.get('updated_by') or data.get('acting_member')
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+            return None
+
+        def _read_json(self, require_body=True):
+            if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
+                if require_body or int(self.headers.get('Content-Length', '0') or 0) > 0:
+                    raise _MediaTypeError('請使用 application/json。')
+            length = int(self.headers.get('Content-Length', '0') or 0)
+            if require_body and (length < 1 or length > MAX_BODY):
+                raise _PayloadSizeError('請求內容過大或為空。')
+            if not require_body and length == 0:
+                return {}
+            if length > MAX_BODY:
+                raise _PayloadSizeError('請求內容過大或為空。')
+            return json.loads(self.rfile.read(length).decode('utf-8'))
+
         def do_GET(self):
             path = self.path.split('?', 1)[0]
             if path == '/api/action-items':
@@ -381,24 +762,34 @@ def handler_for(store):
                 try:
                     items = store.list_action_items(
                         assignee=query.get('assignee', [None])[0],
-                        status=query.get('status', [None])[0])
+                        status=query.get('status', [None])[0],
+                        confirmed=query.get('confirmed', [None])[0])
                 except ValueError as error:
                     return self.reply(400, {'error': str(error)})
                 return self.reply(200, {'items': items})
             if path == '/api/meetings':
                 return self.reply(200, {'meetings': store.list()})
-            if path.startswith('/api/meetings/') and path.endswith('/summary'):
-                meeting_id = path.removeprefix('/api/meetings/').removesuffix('/summary')
-                meeting = store.get(meeting_id)
-                if not meeting:
-                    return self.reply(404, {'error': '找不到會議。'})
-                summary = store.get_summary(meeting_id)
-                if not summary:
-                    return self.reply(404, {'error': '此會議尚未產生 AI 摘要。'})
-                return self.reply(200, summary)
-            if path.startswith('/api/meetings/'):
-                meeting = store.get(path.removeprefix('/api/meetings/'))
-                return self.reply(200, meeting) if meeting else self.reply(404, {'error': '找不到會議。'})
+            meeting_id, resource, sub = _parse_meeting_subpath(path)
+            if meeting_id == '':
+                return self.reply(404, {'error': '找不到 API。'})
+            if meeting_id is not None:
+                if resource == 'summary' and sub is None:
+                    meeting = store.get(meeting_id)
+                    if not meeting:
+                        return self.reply(404, {'error': '找不到會議。'})
+                    summary = store.get_summary(meeting_id)
+                    if not summary:
+                        return self.reply(404, {'error': '此會議尚未產生 AI 摘要。'})
+                    return self.reply(200, summary)
+                if resource == 'collaboration' and sub is None:
+                    try:
+                        return self.reply(200, store.get_collaboration(meeting_id))
+                    except KeyError:
+                        return self.reply(404, {'error': '找不到會議。'})
+                if resource is None:
+                    meeting = store.get(meeting_id)
+                    return self.reply(200, meeting) if meeting else self.reply(404, {'error': '找不到會議。'})
+                return self.reply(404, {'error': '找不到 API。'})
             files = {'/': ('index.html', 'text/html; charset=utf-8'),
                      '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
                      '/style.css': ('style.css', 'text/css; charset=utf-8')}
@@ -432,10 +823,12 @@ def handler_for(store):
                 if update and not meeting_id:
                     return self.reply(404, {'error': '找不到會議。'})
                 if self.command == 'DELETE':
-                    store.delete(meeting_id, data)
+                    store.delete(meeting_id, data, acting_member=self._acting_member(data))
                     return self.reply(200, {'id': meeting_id})
                 meeting = store.save(data, meeting_id)
                 return self.reply(200 if update else 201, meeting)
+            except PermissionError as error:
+                return self.reply(403, {'error': str(error)})
             except Conflict as error:
                 return self.reply(409, {'error': str(error)})
             except KeyError:
@@ -458,8 +851,30 @@ def handler_for(store):
                 except Exception as err:
                     return self.reply(400, {'error': str(err)})
 
-            if path.startswith('/api/meetings/') and path.endswith('/summary'):
-                meeting_id = path.removeprefix('/api/meetings/').removesuffix('/summary')
+            meeting_id, resource, sub = _parse_meeting_subpath(path)
+            if meeting_id == '':
+                return self.reply(404, {'error': '找不到 API。'})
+
+            if meeting_id and resource in ('participants', 'confirmations') and sub is None:
+                try:
+                    data = self._read_json(require_body=True)
+                    result = (store.join_meeting(meeting_id, data) if resource == 'participants'
+                              else store.confirm_summary(meeting_id, data))
+                    return self.reply(200, result)
+                except _MediaTypeError as error:
+                    return self.reply(415, {'error': str(error)})
+                except _PayloadSizeError as error:
+                    return self.reply(413, {'error': str(error)})
+                except Conflict as error:
+                    return self.reply(409, {'error': str(error)})
+                except KeyError:
+                    return self.reply(404, {'error': '找不到會議。'})
+                except LookupError as error:
+                    return self.reply(404, {'error': str(error)})
+                except (ValueError, UnicodeDecodeError) as error:
+                    return self.reply(400, {'error': str(error)})
+
+            if meeting_id and resource == 'summary' and sub is None:
                 meeting = store.get(meeting_id)
                 if not meeting:
                     return self.reply(404, {'error': '找不到會議。'})
@@ -492,7 +907,8 @@ def handler_for(store):
                         analysis['summary'],
                         analysis['decisions'],
                         analysis['action_items'],
-                        provider=analysis.get('provider', 'heuristic')
+                        provider=analysis.get('provider', 'heuristic'),
+                        updated_by=self._acting_member(req_data)
                     )
                     return self.reply(201, saved)
                 except Exception as error:
@@ -504,21 +920,18 @@ def handler_for(store):
             path = self.path.split('?', 1)[0]
             if path.startswith('/api/action-items/'):
                 return self.action_item()
-            if path.startswith('/api/meetings/') and path.endswith('/summary'):
-                meeting_id = path.removeprefix('/api/meetings/').removesuffix('/summary')
+            meeting_id, resource, sub = _parse_meeting_subpath(path)
+            if meeting_id == '':
+                return self.reply(404, {'error': '找不到 API。'})
+            if meeting_id and resource == 'summary' and sub is None:
                 origin = self.headers.get('Origin')
                 if origin and origin != 'http://' + self.headers.get('Host', ''):
                     return self.reply(403, {'error': '不接受跨來源請求。'})
                 meeting = store.get(meeting_id)
                 if not meeting:
                     return self.reply(404, {'error': '找不到會議。'})
-                if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
-                    return self.reply(415, {'error': '請使用 application/json。'})
                 try:
-                    length = int(self.headers.get('Content-Length', '0'))
-                    if length < 1 or length > MAX_BODY:
-                        return self.reply(413, {'error': '請求內容過大或為空。'})
-                    data = json.loads(self.rfile.read(length).decode('utf-8'))
+                    data = self._read_json(require_body=True)
                     if not isinstance(data, dict):
                         return self.reply(400, {'error': '請提供 JSON 物件。'})
                     saved = store.save_summary(
@@ -528,16 +941,50 @@ def handler_for(store):
                         data.get('decisions', []),
                         data.get('action_items', []),
                         provider=data.get('provider', 'manual'),
-                        manual=True
+                        manual=True,
+                        expected_summary_revision=data.get('summary_revision'),
+                        updated_by=self._acting_member(data)
                     )
                     return self.reply(200, saved)
-                except (ValueError, KeyError) as error:
+                except _MediaTypeError as error:
+                    return self.reply(415, {'error': str(error)})
+                except _PayloadSizeError as error:
+                    return self.reply(413, {'error': str(error)})
+                except PermissionError as error:
+                    return self.reply(403, {'error': str(error)})
+                except Conflict as error:
+                    return self.reply(409, {'error': str(error)})
+                except (ValueError, KeyError, UnicodeDecodeError) as error:
                     return self.reply(400, {'error': str(error)})
             self.write_meeting()
 
         def do_DELETE(self):
-            if self.path.split('?', 1)[0].startswith('/api/action-items/'):
+            path = self.path.split('?', 1)[0]
+            if path.startswith('/api/action-items/'):
                 return self.action_item()
+            meeting_id, resource, sub = _parse_meeting_subpath(path)
+            if meeting_id == '':
+                return self.reply(404, {'error': '找不到 API。'})
+            if meeting_id and resource in ('participants', 'confirmations') and sub is not None:
+                if self.cross_origin():
+                    return self.reply(403, {'error': '不接受跨來源請求。'})
+                try:
+                    data = self._read_json(require_body=False)
+                    actor = self._acting_member(data)
+                    result = (store.leave_meeting(meeting_id, sub, acting_member=actor)
+                              if resource == 'participants'
+                              else store.revoke_confirmation(meeting_id, sub, acting_member=actor))
+                    return self.reply(200, result)
+                except _MediaTypeError as error:
+                    return self.reply(415, {'error': str(error)})
+                except _PayloadSizeError as error:
+                    return self.reply(413, {'error': str(error)})
+                except PermissionError as error:
+                    return self.reply(403, {'error': str(error)})
+                except KeyError:
+                    return self.reply(404, {'error': '找不到會議或目標成員。'})
+                except (ValueError, UnicodeDecodeError) as error:
+                    return self.reply(400, {'error': str(error)})
             self.write_meeting()
 
     return Handler

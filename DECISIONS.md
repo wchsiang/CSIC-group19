@@ -100,3 +100,16 @@ Led by: 莊沐學（以 Claude Code 協助實作，見 `docs/prompt_log.md`）�
 
 ## 2026-11-27 — Code steward 交接
 自 2026-11-27 起，由莊沐學接任林為皓的 code steward 職務。
+
+## 2026-12-15 — C 模組：雙人加入、協作編輯鎖定與共同確認
+
+狀態：已在 `feat/module-c` 分支實作並通過 Python 後端整合測試（Node.js 前端測試待 CI 執行）。
+
+- 問題：目前系統僅支援單機或 `--lan` 開放區網存取，缺乏成員身分識別、整理結果共同確認、多人編修衝突鎖定及與待辦總覽的確認連動，尚未成為完整的 CP2 雙人原型。
+- 選擇：
+  1. **獨立 `meeting_participants` 與 `summary_confirmations` 資料表**：將成員加入狀態與摘要確認紀錄獨立保存，刪除會議時一併清除；舊資料庫啟動時自動 `ALTER TABLE` 補齊 `summaries.summary_revision` 與 `updated_by`。
+  2. **摘要版本樂觀鎖與過期失效**：`summaries` 每次產生或編修均遞增 `summary_revision`。共同編輯（`PUT /api/meetings/{id}/summary`）帶 `summary_revision` 檢查（不符回傳 409），確認紀錄綁定 `summary_revision`，一旦整理內容修改，舊版確認自動標記 `is_outdated` 並重置共識計數。
+  3. **雙人共識門檻（`REQUIRED_CONFIRMATIONS = 2`）**：至少 2 位不同成員對最新 `summary_revision` 送出 `confirmed`、無成員標記 `needs_revision` 且摘要未相對於原文過期（`is_stale == false`），始判定為 `is_confirmed: true`。
+  4. **相容性權限檢查**：保留不帶成員身分的既有 API 呼叫完全相容；當會議已有加入成員且請求帶有 `X-Member-Name` 或 `updated_by` 時，未加入成員不可編修整理結果，非本人或非主持人（`host`）不可撤回他人確認、移除他人或刪除會議（403）。
+  5. **與 D 模組整合**：`GET /api/action-items` 附帶 `meeting_confirmed`、`confirmed_count`、`confirmed_by` 並支援 `?confirmed=true|false` 篩選；前端待辦總覽新增「只顯示已共同確認」篩選並切換顯示「✅ 已共同確認」／「⏳ 等待共同確認」標籤。
+- 證據：`app.py`、`static/index.html`、`static/app.js`、`static/style.css`、`tests/test_module_c.py`、`tests/test_frontend.cjs`、`docs/module_c.md`。
