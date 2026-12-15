@@ -319,6 +319,41 @@ class ModuleCTest(unittest.TestCase):
         collab = store.confirm_summary('m1', {'member_name': '小明', 'summary_revision': 1})
         self.assertEqual(collab['consensus']['confirmed_count'], 1)
 
+    def test_removing_member_clears_their_confirmation_and_breaks_consensus(self):
+        meeting, _ = self.create_meeting_with_summary()
+        mid = meeting['id']
+        self.request(f'/api/meetings/{mid}/participants', 'POST', {'member_name': '小明'})
+        self.request(f'/api/meetings/{mid}/participants', 'POST', {'member_name': '小華'})
+        self.request(f'/api/meetings/{mid}/confirmations', 'POST', {
+            'member_name': '小明', 'summary_revision': 1, 'status': 'confirmed',
+        })
+        status, confirmed = self.request(f'/api/meetings/{mid}/confirmations', 'POST', {
+            'member_name': '小華', 'summary_revision': 1, 'status': 'confirmed',
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(confirmed['consensus']['is_confirmed'])
+        self.assertEqual(len(self.request('/api/action-items?confirmed=true')[1]['items']), 2)
+
+        # Host removes 小華 -> 小華's confirmation must be deleted too, breaking consensus.
+        status, after_kick = self.request(
+            f"/api/meetings/{mid}/participants/{quote('小華')}",
+            'DELETE',
+            **{'X-Member-Name': quote('小明')},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual([p['member_name'] for p in after_kick['participants']], ['小明'])
+        self.assertEqual([c['member_name'] for c in after_kick['confirmations']], ['小明'])
+        self.assertEqual(after_kick['consensus']['confirmed_count'], 1)
+        self.assertEqual(after_kick['consensus']['status'], 'unconfirmed')
+        self.assertFalse(after_kick['consensus']['is_confirmed'])
+        self.assertEqual(self.request('/api/action-items?confirmed=true')[1]['items'], [])
+
+        # Re-joining later does not restore the old confirmation automatically.
+        status, rejoined = self.request(f'/api/meetings/{mid}/participants', 'POST', {'member_name': '小華'})
+        self.assertEqual(status, 200)
+        self.assertEqual(rejoined['consensus']['confirmed_count'], 1)
+        self.assertFalse(rejoined['consensus']['is_confirmed'])
+
 
 if __name__ == '__main__':
     unittest.main()

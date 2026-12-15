@@ -76,11 +76,38 @@ function saveDraft() {
     storedDraft = {key, raw};
   } catch { status('草稿無法保存在瀏覽器，請手動儲存會議。', true); }
 }
-function markDirty() { dirty = true; count(); status('尚未儲存'); saveDraft(); }
+function markDirty() { dirty = true; count(); status('尚未儲存', false, { toast: false }); saveDraft(); }
 
-function status(message, error = false) {
+const activeToasts = new Set();
+function showToast(message, error = false) {
+  if (!message) return;
+  const container = $('toast-container');
+  if (!container || activeToasts.has(message)) return;
+  activeToasts.add(message);
+  const toast = document.createElement('div');
+  toast.className = error ? 'toast toast-error' : 'toast';
+  toast.setAttribute('role', error ? 'alert' : 'status');
+  const text = document.createElement('span');
+  text.textContent = message;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'toast-close';
+  close.textContent = '×';
+  close.setAttribute('aria-label', '關閉通知');
+  const dismiss = () => {
+    activeToasts.delete(message);
+    toast.remove();
+  };
+  close.onclick = dismiss;
+  toast.append(text, close);
+  container.append(toast);
+  setTimeout(dismiss, error ? 5000 : 3200);
+}
+
+function status(message, error = false, { toast = true } = {}) {
   $('status').textContent = message;
   $('status').dataset.error = String(error);
+  if (toast && message) showToast(message, error);
 }
 async function api(path, options) {
   const response = await fetch(path, options);
@@ -169,7 +196,7 @@ async function saveMeeting(asCopy = false) {
   if (busy) return;
   if (!$('title').value.trim() || !$('transcript').value.trim()) return status('標題與會議內容不能只有空白。', true);
   setBusy(true);
-  status('正在儲存…');
+  status('正在儲存…', false, { toast: false });
   try {
     const updating = current && !asCopy;
     const suffix = ' (衝突備份)';
@@ -505,7 +532,7 @@ $('generate-summary').onclick = async () => {
 
   const settings = getLLMSettings();
   const providerLabel = settings.provider === 'claude' ? 'Claude' : (settings.provider === 'gemini' ? 'Gemini' : (settings.provider === 'openai' ? 'OpenAI' : '本機離線規則'));
-  status(`正在透過 ${providerLabel} 分析並整理會議逐字稿…`);
+  status(`正在透過 ${providerLabel} 分析並整理會議逐字稿…`, false, { toast: false });
 
   try {
     const payload = (settings.provider !== 'heuristic' && settings.api_key) ? {
@@ -625,7 +652,7 @@ $('save-summary-edit').onclick = async () => {
   }
 
   setBusy(true);
-  status('正在儲存人工微調的摘要與待辦…');
+  status('正在儲存人工微調的摘要與待辦…', false, { toast: false });
   try {
     const updated = await api(`/api/meetings/${current.id}/summary`, {
       method: 'PUT',
@@ -670,9 +697,10 @@ function todoAssignees(items) {
   return [...new Set(items.map(item => item.assignee))].sort((a, b) => a.localeCompare(b, 'zh-Hant'));
 }
 
-function todoStatus(message, error = false) {
+function todoStatus(message, error = false, { toast = false } = {}) {
   $('todo-status').textContent = message;
   $('todo-status').dataset.error = String(error);
+  if (toast && message) showToast(message, error);
 }
 
 async function loadTodos() {
@@ -681,7 +709,7 @@ async function loadTodos() {
     todoItems = Array.isArray(body.items) ? body.items : [];
     renderTodos();
   } catch (error) {
-    todoStatus(`無法載入待辦：${error.message}`, true);
+    todoStatus(`無法載入待辦：${error.message}`, true, { toast: true });
   }
 }
 
@@ -785,7 +813,7 @@ async function changeTodo(item, options, doneMessage) {
   // Reload first (another device may have changed it), then show the outcome so
   // the list summary does not hide an error.
   await loadTodos();
-  todoStatus(message, failed);
+  todoStatus(message, failed, { toast: true });
   if (current?.id === item.meeting_id) loadSummary(item.meeting_id);
 }
 
@@ -842,10 +870,11 @@ function memberHeaders() {
   return name ? { 'X-Member-Name': encodeURIComponent(name) } : {};
 }
 
-function collabStatus(message, error = false) {
+function collabStatus(message, error = false, { toast = true } = {}) {
   if (!$('collab-status')) return;
   $('collab-status').textContent = message;
   $('collab-status').dataset.error = String(error);
+  if (toast && message) showToast(message, error);
 }
 
 function requireMemberName() {
@@ -980,6 +1009,7 @@ async function leaveMeeting(targetName) {
       headers: { ...memberHeaders() },
     });
     renderCollaboration(collab);
+    loadTodos();
     collabStatus(targetName === currentMemberName() ? '你已離開此會議協作。' : `已移除成員「${targetName}」。`);
   } catch (error) {
     collabStatus(error.message, true);

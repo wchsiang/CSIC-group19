@@ -312,6 +312,8 @@ class Store:
                 raise KeyError(target)
             db.execute('DELETE FROM meeting_participants WHERE meeting_id=? AND member_name=?',
                        (meeting_id, target))
+            db.execute('DELETE FROM summary_confirmations WHERE meeting_id=? AND member_name=?',
+                       (meeting_id, target))
             if target_row['role'] == 'host':
                 next_host = db.execute(
                     'SELECT member_name FROM meeting_participants WHERE meeting_id=? ORDER BY joined_at, member_name LIMIT 1',

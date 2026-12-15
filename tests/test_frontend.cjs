@@ -349,3 +349,36 @@ test('to-do filter supports onlyConfirmed option', () => {
   const ids = [...context.filterTodos(sample, {onlyConfirmed: true})].map(i => i.id);
   assert.deepEqual(ids, ['a']);
 });
+
+test('toast notifications appear for member switch and skip typing indicators', async () => {
+  const {element: e, context} = browser();
+  const toasts = [];
+  e('toast-container').append = node => toasts.push(node);
+  context.setTimeout = () => {};
+
+  e('title').value = '打字中';
+  e('title').input();
+  assert.equal(toasts.length, 0);
+
+  e('member-name-input').value = '小明';
+  e('save-member-btn').onclick();
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].className, 'toast');
+
+  const fetched = [];
+  context.fetch = async (url, options) => {
+    fetched.push([url, options?.method || 'GET']);
+    if (url.includes('/participants/')) {
+      return {ok: true, json: async () => ({
+        meeting_id: 'm1', meeting_revision: 1, summary_revision: 1,
+        participants: [{member_name: '小明', role: 'host'}], confirmations: [],
+        consensus: {status: 'unconfirmed', confirmed_count: 1, required_count: 2, is_confirmed: false},
+      })};
+    }
+    return {ok: true, json: async () => ({items: []})};
+  };
+  vm.runInContext("current = {id: 'm1', revision: 1};", context);
+  await context.leaveMeeting('小華');
+  assert.ok(fetched.some(([url, method]) => url === '/api/action-items' && method === 'GET'));
+  assert.equal(toasts.length, 2);
+});
