@@ -82,24 +82,24 @@ const activeToasts = new Set();
 function showToast(message, error = false) {
   if (!message) return;
   const container = $('toast-container');
-  if (!container || activeToasts.has(message)) return;
+  if (!container || typeof container.append !== 'function' || activeToasts.has(message)) return;
   activeToasts.add(message);
   const toast = document.createElement('div');
   toast.className = error ? 'toast toast-error' : 'toast';
-  toast.setAttribute('role', error ? 'alert' : 'status');
+  toast.setAttribute?.('role', error ? 'alert' : 'status');
   const text = document.createElement('span');
   text.textContent = message;
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'toast-close';
   close.textContent = '×';
-  close.setAttribute('aria-label', '關閉通知');
+  close.setAttribute?.('aria-label', '關閉通知');
   const dismiss = () => {
     activeToasts.delete(message);
-    toast.remove();
+    toast.remove?.();
   };
   close.onclick = dismiss;
-  toast.append(text, close);
+  toast.append?.(text, close);
   container.append(toast);
   setTimeout(dismiss, error ? 5000 : 3200);
 }

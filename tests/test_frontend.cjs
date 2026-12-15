@@ -190,7 +190,10 @@ test('download preserves unsaved text and exports UTF-8 text only', async () => 
   const {element: e, context} = existingMeeting();
   let blob, anchor, revoked;
   context.URL = {createObjectURL: value => {blob = value; return 'blob:test';}, revokeObjectURL: value => {revoked = value;}};
-  context.document.createElement = () => (anchor = {click() {}, remove() {}});
+  const createElement = context.document.createElement;
+  context.document.createElement = tag => tag === 'a'
+    ? (anchor = {click() {}, remove() {}})
+    : createElement(tag);
   e('title').value = 'a/b';
   e('download').onclick();
   assert.equal(await blob.text(), '我的未儲存文字');
