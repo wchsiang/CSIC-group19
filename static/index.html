@@ -11,7 +11,14 @@
     <strong>會議筆記</strong>
     <span>CSIC · GROUP 19</span>
   </div>
-  <button id="open-settings" type="button" class="settings-btn" title="設定 AI 模型與 API Key">⚙️ AI 模型設定</button>
+  <div class="header-actions">
+    <div class="member-identity">
+      <label for="member-name-input">我的名稱</label>
+      <input id="member-name-input" type="text" maxlength="40" placeholder="例如：小明" autocomplete="off">
+      <button id="save-member-btn" type="button" class="secondary">套用身分</button>
+    </div>
+    <button id="open-settings" type="button" class="settings-btn" title="設定 AI 模型與 API Key">⚙️ AI 模型設定</button>
+  </div>
 </header>
 <main>
   <aside><div class="aside-heading"><h2>已儲存的會議</h2><button id="refresh" type="button">重新整理</button></div>
@@ -134,6 +141,35 @@
       <div id="no-summary-hint" class="hint">
         此會議尚未產生 AI 摘要。儲存會議後點擊「產生 AI 摘要與待辦」即可自動整理。
       </div>
+
+      <!-- Module C: Dual-User Collaboration & Shared Confirmation -->
+      <div id="collab-section" class="collab-card" role="region" aria-labelledby="collab-heading">
+        <div class="summary-header">
+          <div>
+            <h3 id="collab-heading">👥 雙人協作與共同確認</h3>
+            <span id="consensus-badge" class="badge">尚未產生摘要</span>
+          </div>
+          <div class="summary-header-actions">
+            <label class="draft-option"><input id="auto-sync" type="checkbox" checked> 自動同步</label>
+            <button id="sync-now" type="button" class="secondary">🔄 立即同步</button>
+            <button id="join-meeting" type="button" class="secondary">🙋 加入此會議</button>
+          </div>
+        </div>
+        <div class="collab-participants">
+          <span class="collab-label">已加入成員：</span>
+          <div id="participants-list" class="participants-list"></div>
+        </div>
+        <div id="confirm-controls" class="confirm-controls" hidden>
+          <input id="confirm-note" type="text" maxlength="200" placeholder="選填備註（例如：同意分工，或說明建議修改處）" autocomplete="off">
+          <div class="confirm-actions">
+            <button id="confirm-summary" type="button" class="primary">✅ 我同意並確認</button>
+            <button id="request-revision" type="button" class="secondary">📝 建議修改</button>
+            <button id="revoke-confirmation" type="button" class="secondary" hidden>↩️ 撤回我的確認</button>
+          </div>
+        </div>
+        <ul id="confirmations-list" class="confirmations-list"></ul>
+        <p id="collab-status" class="hint" role="status" aria-live="polite"></p>
+      </div>
     </div>
 
     <!-- Module D: cross-meeting to-do overview -->
@@ -150,6 +186,7 @@
         <label for="todo-assignee">負責人</label>
         <select id="todo-assignee" class="form-select"></select>
         <label class="draft-option"><input id="todo-show-done" type="checkbox"> 顯示已完成</label>
+        <label class="draft-option"><input id="todo-only-confirmed" type="checkbox"> 只顯示已共同確認</label>
       </div>
       <p id="todo-status" class="hint" role="status" aria-live="polite"></p>
       <ul id="todo-list" class="todo-list"></ul>
@@ -199,5 +236,6 @@
     </form>
   </div>
 </dialog>
+<div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 </body>
 </html>

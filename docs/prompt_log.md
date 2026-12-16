@@ -1,4 +1,19 @@
-# AI interaction log — A, B & D modules
+# AI interaction log — A, B, C & D modules
+
+## C 模組：雙人加入、共同確認與同步（2026-12-15）
+
+工具：Antigravity（Gemini 4 Hydrogen）。
+
+使用者提示原文：「請開另一個branch實作module c，並生成test進行驗證」
+
+採用：
+1. `app.py`：新增 `meeting_participants`、`summary_confirmations` 資料表與 `summaries.summary_revision` / `updated_by` 遷移；實作 `/api/meetings/{id}/collaboration`、`/participants`、`/confirmations` 端點、摘要編輯 409 樂觀鎖、成員／主持人權限驗證（403），以及 `GET /api/action-items` 的共同確認欄位與 `?confirmed=true|false` 篩選。
+2. `static/`：頁首新增成員身分輸入；摘要區新增「👥 雙人協作與共同確認」卡片（加入／離開會議、同意確認／建議修改／撤回、備註與 3 秒自動同步）；待辦總覽新增「只顯示已共同確認」勾選。
+3. `tests/test_module_c.py`（8 項整合測試）與 `tests/test_frontend.cjs`（新增 4 項模擬 DOM 測試），以及 `docs/module_c.md`、`DECISIONS.md`。
+
+驗證：`python -m unittest discover -s tests -v`（共 38 項全數通過）。本機未安裝 Node.js，前端 JS 檢查與 `tests/test_frontend.cjs` 待 GitHub Actions CI 執行確認。
+
+---
 
 ## D 模組：跨會議待辦總覽（2026-11-25）
 

@@ -4,9 +4,13 @@ let dirty = false;
 let busy = false;
 const LEGACY_DRAFT_KEY = 'csic19.meeting-input.draft.v1';
 const LLM_SETTINGS_KEY = 'csic19.llm.settings.v1';
+const MEMBER_NAME_KEY = 'csic19.member.v1';
 let pendingDraft = null;
 let storedDraft = null;
 let currentSummary = null;
+let currentCollaboration = null;
+let syncTimer = null;
+let syncInFlight = false;
 
 function draftKey() { return `csic19.draft.${current?.id ?? 'new'}`; }
 function readDraft(recoverLegacy = false) {
@@ -72,11 +76,38 @@ function saveDraft() {
     storedDraft = {key, raw};
   } catch { status('草稿無法保存在瀏覽器，請手動儲存會議。', true); }
 }
-function markDirty() { dirty = true; count(); status('尚未儲存'); saveDraft(); }
+function markDirty() { dirty = true; count(); status('尚未儲存', false, { toast: false }); saveDraft(); }
 
-function status(message, error = false) {
+const activeToasts = new Set();
+function showToast(message, error = false) {
+  if (!message) return;
+  const container = $('toast-container');
+  if (!container || typeof container.append !== 'function' || activeToasts.has(message)) return;
+  activeToasts.add(message);
+  const toast = document.createElement('div');
+  toast.className = error ? 'toast toast-error' : 'toast';
+  toast.setAttribute?.('role', error ? 'alert' : 'status');
+  const text = document.createElement('span');
+  text.textContent = message;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'toast-close';
+  close.textContent = '×';
+  close.setAttribute?.('aria-label', '關閉通知');
+  const dismiss = () => {
+    activeToasts.delete(message);
+    toast.remove?.();
+  };
+  close.onclick = dismiss;
+  toast.append?.(text, close);
+  container.append(toast);
+  setTimeout(dismiss, error ? 5000 : 3200);
+}
+
+function status(message, error = false, { toast = true } = {}) {
   $('status').textContent = message;
   $('status').dataset.error = String(error);
+  if (toast && message) showToast(message, error);
 }
 async function api(path, options) {
   const response = await fetch(path, options);
@@ -109,8 +140,11 @@ function render(meeting) {
   if (meeting) {
     $('summary-section').hidden = false;
     loadSummary(meeting.id);
+    startAutoSync();
   } else {
     currentSummary = null;
+    currentCollaboration = null;
+    stopAutoSync();
     $('summary-section').hidden = true;
     if ($('summary-edit-form')) $('summary-edit-form').hidden = true;
     if ($('edit-summary')) $('edit-summary').hidden = true;
@@ -151,7 +185,7 @@ async function loadList() {
 }
 function setBusy(value) {
   busy = value;
-  for (const id of ['title', 'transcript', 'save', 'delete', 'new', 'refresh', 'import-file', 'restore', 'discard', 'keep-draft', 'save-copy', 'reload-latest', 'download', 'generate-summary', 'open-settings', 'edit-summary', 'add-action-item', 'save-summary-edit', 'cancel-summary-edit']) {
+  for (const id of ['title', 'transcript', 'save', 'delete', 'new', 'refresh', 'import-file', 'restore', 'discard', 'keep-draft', 'save-copy', 'reload-latest', 'download', 'generate-summary', 'open-settings', 'edit-summary', 'add-action-item', 'save-summary-edit', 'cancel-summary-edit', 'join-meeting', 'sync-now', 'confirm-summary', 'request-revision', 'revoke-confirmation']) {
     const el = $(id);
     if (el) el.disabled = value;
   }
@@ -162,7 +196,7 @@ async function saveMeeting(asCopy = false) {
   if (busy) return;
   if (!$('title').value.trim() || !$('transcript').value.trim()) return status('標題與會議內容不能只有空白。', true);
   setBusy(true);
-  status('正在儲存…');
+  status('正在儲存…', false, { toast: false });
   try {
     const updating = current && !asCopy;
     const suffix = ' (衝突備份)';
@@ -198,7 +232,7 @@ $('delete').onclick = async () => {
   try {
     await api(`/api/meetings/${current.id}`, {
       method: 'DELETE',
-      headers: {'Content-Type': 'application/json'},
+      headers: {'Content-Type': 'application/json', ...memberHeaders()},
       body: JSON.stringify({revision: current.revision}),
     });
     const cleared = clearDraft();
@@ -404,8 +438,10 @@ $('clear-settings-btn').onclick = () => {
 async function loadSummary(meetingId) {
   try {
     const data = await api(`/api/meetings/${meetingId}/summary`);
+    if (current?.id !== meetingId) return;
     renderSummary(data);
   } catch (error) {
+    if (current?.id !== meetingId) return;
     if (error.status === 404) {
       currentSummary = null;
       $('summary-content').hidden = true;
@@ -420,6 +456,7 @@ async function loadSummary(meetingId) {
     } else {
       status(`無法載入 AI 摘要：${error.message}`, true);
     }
+    loadCollaboration(meetingId);
   }
 }
 
@@ -483,8 +520,11 @@ function renderSummary(data) {
   }
 
   $('summary-provider').textContent = data.provider ? `✨ 由 ${data.provider} 整理` : '';
-  $('summary-meta').textContent = `最後整理時間：${new Date(data.updated_at).toLocaleString()}`;
+  const summaryRevLabel = data.summary_revision ? ` · 整理版本 v${data.summary_revision}` : '';
+  const updatedByLabel = data.updated_by ? ` · 更新者：${data.updated_by}` : '';
+  $('summary-meta').textContent = `最後整理時間：${new Date(data.updated_at).toLocaleString()}${summaryRevLabel}${updatedByLabel}`;
   $('generate-summary').textContent = '🔄 重新產生摘要';
+  if (data.collaboration) renderCollaboration(data.collaboration);
 }
 
 $('generate-summary').onclick = async () => {
@@ -494,24 +534,31 @@ $('generate-summary').onclick = async () => {
 
   const settings = getLLMSettings();
   const providerLabel = settings.provider === 'claude' ? 'Claude' : (settings.provider === 'gemini' ? 'Gemini' : (settings.provider === 'openai' ? 'OpenAI' : '本機離線規則'));
-  status(`正在透過 ${providerLabel} 分析並整理會議逐字稿…`);
+  status(`正在透過 ${providerLabel} 分析並整理會議逐字稿…`, false, { toast: false });
 
+  const targetId = current.id;
   try {
     const payload = (settings.provider !== 'heuristic' && settings.api_key) ? {
       provider: settings.provider,
       api_key: settings.api_key,
-      model: settings.model || undefined
-    } : { provider: settings.provider };
+      model: settings.model || undefined,
+      summary_revision: currentSummary?.summary_revision
+    } : {
+      provider: settings.provider,
+      summary_revision: currentSummary?.summary_revision
+    };
 
-    const summary = await api(`/api/meetings/${current.id}/summary`, {
+    const summary = await api(`/api/meetings/${targetId}/summary`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...memberHeaders() },
       body: JSON.stringify(payload)
     });
+    if (current?.id !== targetId) return;
     renderSummary(summary);
     loadTodos();
     status(`已完成 AI 會議整理（${summary.provider || providerLabel}）。`);
   } catch (error) {
+    if (current?.id !== targetId) return;
     status(error.message, true);
   } finally {
     setBusy(false);
@@ -613,24 +660,30 @@ $('save-summary-edit').onclick = async () => {
     action_items.push(tr.dataset?.id ? { id: tr.dataset.id, assignee, task, due } : { assignee, task, due });
   }
 
+  const targetId = current.id;
   setBusy(true);
-  status('正在儲存人工微調的摘要與待辦…');
+  status('正在儲存人工微調的摘要與待辦…', false, { toast: false });
   try {
-    const updated = await api(`/api/meetings/${current.id}/summary`, {
+    const updated = await api(`/api/meetings/${targetId}/summary`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...memberHeaders() },
       body: JSON.stringify({
         summary,
         decisions,
         action_items,
-        provider: '人工微調'
+        provider: '人工微調',
+        summary_revision: currentSummary?.summary_revision,
+        updated_by: currentMemberName() || undefined
       })
     });
+    if (current?.id !== targetId) return;
     renderSummary(updated);
     loadTodos();
     status('已成功儲存人工微調的會議摘要與待辦事項。');
   } catch (error) {
+    if (current?.id !== targetId) return;
     status(error.message, true);
+    if (error.status === 409) collabStatus(error.message, true);
   } finally {
     setBusy(false);
   }
@@ -645,17 +698,21 @@ function todoStatusLabel(item) {
   return item.status === 'done' ? '✅ 已完成' : '待辦';
 }
 
-function filterTodos(items, { assignee = ALL_ASSIGNEES, showDone = false } = {}) {
-  return items.filter(item => (!assignee || item.assignee === assignee) && (showDone || item.status !== 'done'));
+function filterTodos(items, { assignee = ALL_ASSIGNEES, showDone = false, onlyConfirmed = false } = {}) {
+  return items.filter(item =>
+    (!assignee || item.assignee === assignee) &&
+    (showDone || item.status !== 'done') &&
+    (!onlyConfirmed || item.meeting_confirmed === true));
 }
 
 function todoAssignees(items) {
   return [...new Set(items.map(item => item.assignee))].sort((a, b) => a.localeCompare(b, 'zh-Hant'));
 }
 
-function todoStatus(message, error = false) {
+function todoStatus(message, error = false, { toast = false } = {}) {
   $('todo-status').textContent = message;
   $('todo-status').dataset.error = String(error);
+  if (toast && message) showToast(message, error);
 }
 
 async function loadTodos() {
@@ -664,7 +721,7 @@ async function loadTodos() {
     todoItems = Array.isArray(body.items) ? body.items : [];
     renderTodos();
   } catch (error) {
-    todoStatus(`無法載入待辦：${error.message}`, true);
+    todoStatus(`無法載入待辦：${error.message}`, true, { toast: true });
   }
 }
 
@@ -698,7 +755,11 @@ function renderTodos() {
   renderAssigneeOptions();
   const openCount = todoItems.filter(item => item.status !== 'done').length;
   $('todo-count').textContent = openCount ? `(${openCount})` : '';
-  const visible = filterTodos(todoItems, { assignee: $('todo-assignee').value, showDone: $('todo-show-done').checked });
+  const visible = filterTodos(todoItems, {
+    assignee: $('todo-assignee').value,
+    showDone: $('todo-show-done').checked,
+    onlyConfirmed: $('todo-only-confirmed')?.checked
+  });
   $('todo-list').replaceChildren();
   todoStatus(todoItems.length
     ? `顯示 ${visible.length} 項，共 ${openCount} 項未完成。`
@@ -722,7 +783,11 @@ function renderTodos() {
 
     const tags = document.createElement('span');
     tags.className = 'todo-tags';
-    if (item.origin === 'ai') tags.append(todoTag('AI 產生 · 尚未確認', 'badge'));
+    if (item.meeting_confirmed) {
+      tags.append(todoTag('✅ 已共同確認', 'badge badge-success'));
+    } else if (item.origin === 'ai' || (item.confirmed_count || 0) > 0) {
+      tags.append(todoTag(`⏳ 等待共同確認 (${item.confirmed_count || 0}/2)`, 'badge'));
+    }
     if (item.summary_stale) tags.append(todoTag('摘要待更新', 'badge badge-warning'));
 
     const body = document.createElement('div');
@@ -760,7 +825,7 @@ async function changeTodo(item, options, doneMessage) {
   // Reload first (another device may have changed it), then show the outcome so
   // the list summary does not hide an error.
   await loadTodos();
-  todoStatus(message, failed);
+  todoStatus(message, failed, { toast: true });
   if (current?.id === item.meeting_id) loadSummary(item.meeting_id);
 }
 
@@ -796,8 +861,365 @@ async function openMeetingFromTodo(item) {
 
 $('todo-assignee').onchange = renderTodos;
 $('todo-show-done').onchange = renderTodos;
+$('todo-only-confirmed').onchange = renderTodos;
 $('todo-refresh').onclick = loadTodos;
 $('todo-jump').onclick = () => $('todo-section').scrollIntoView?.({ behavior: 'smooth' });
 
+// ── Module C: dual-user collaboration, confirmations & sync ───────────────
+function readMemberName() {
+  try {
+    const saved = localStorage.getItem(MEMBER_NAME_KEY);
+    if (saved && $('member-name-input')) $('member-name-input').value = saved;
+  } catch {}
+}
+
+function currentMemberName() {
+  return ($('member-name-input')?.value || '').trim();
+}
+
+function memberHeaders() {
+  const name = currentMemberName();
+  return name ? { 'X-Member-Name': encodeURIComponent(name) } : {};
+}
+
+function collabStatus(message, error = false, { toast = true } = {}) {
+  if (!$('collab-status')) return;
+  $('collab-status').textContent = message;
+  $('collab-status').dataset.error = String(error);
+  if (toast && message) showToast(message, error);
+}
+
+function requireMemberName() {
+  const name = currentMemberName();
+  if (!name) {
+    collabStatus('請先在上方「我的名稱」填入你的名字（例如：小明）。', true);
+    $('member-name-input')?.focus();
+    return null;
+  }
+  if (name.length > 40) {
+    collabStatus('成員名稱最多 40 字。', true);
+    return null;
+  }
+  return name;
+}
+
+function renderCollaboration(collab) {
+  currentCollaboration = collab || null;
+  if (!collab) return;
+  const me = currentMemberName();
+  const participants = Array.isArray(collab.participants) ? collab.participants : [];
+  const confirmations = Array.isArray(collab.confirmations) ? collab.confirmations : [];
+  const consensus = collab.consensus || { status: 'no_summary', confirmed_count: 0, required_count: 2 };
+  const amHost = participants.some(p => p.member_name === me && p.role === 'host');
+  const amJoined = participants.some(p => p.member_name === me);
+
+  const badge = $('consensus-badge');
+  if (badge) {
+    const labels = {
+      confirmed: [`✅ 雙人已共同確認 (${consensus.confirmed_count}/${consensus.required_count})`, 'badge badge-success'],
+      needs_revision: ['🛠️ 有成員建議修改', 'badge badge-warning'],
+      stale: ['⚠️ 摘要待更新後確認', 'badge badge-warning'],
+      no_summary: ['尚未產生摘要', 'badge'],
+      unconfirmed: [`⏳ 等待共同確認 (${consensus.confirmed_count}/${consensus.required_count})`, 'badge'],
+    };
+    const [text, cls] = labels[consensus.status] || labels.unconfirmed;
+    badge.textContent = text;
+    badge.className = cls;
+  }
+
+  if ($('join-meeting')) {
+    $('join-meeting').textContent = amJoined ? '🔄 更新在線狀態' : '🙋 加入此會議';
+  }
+
+  const pList = $('participants-list');
+  if (pList) {
+    pList.replaceChildren();
+    if (!participants.length) {
+      const empty = document.createElement('span');
+      empty.className = 'hint';
+      empty.textContent = '尚無成員加入，請在上方填入名稱後按「加入此會議」。';
+      pList.append(empty);
+    } else {
+      for (const p of participants) {
+        const chip = document.createElement('span');
+        chip.className = p.member_name === me ? 'participant-chip participant-chip-self' : 'participant-chip';
+        chip.textContent = `${p.member_name}${p.role === 'host' ? ' (主持人)' : ''}`;
+        if (p.member_name === me || amHost) {
+          const removeBtn = document.createElement('button');
+          removeBtn.type = 'button';
+          removeBtn.className = 'chip-remove';
+          removeBtn.textContent = '✕';
+          removeBtn.title = p.member_name === me ? '離開會議' : `移除 ${p.member_name}`;
+          removeBtn.onclick = () => leaveMeeting(p.member_name);
+          chip.append(removeBtn);
+        }
+        pList.append(chip);
+      }
+    }
+  }
+
+  const hasSummary = Boolean(currentSummary && collab.summary_revision != null);
+  if ($('confirm-controls')) $('confirm-controls').hidden = !hasSummary;
+  const myConf = confirmations.find(c => c.member_name === me);
+  if ($('revoke-confirmation')) $('revoke-confirmation').hidden = !myConf;
+
+  const cList = $('confirmations-list');
+  if (cList) {
+    cList.replaceChildren();
+    for (const c of confirmations) {
+      const li = document.createElement('li');
+      li.className = c.is_outdated ? 'confirmation-item confirmation-outdated' : 'confirmation-item';
+      const left = document.createElement('span');
+      const stateLabel = c.status === 'needs_revision' ? '📝 建議修改' : '✅ 已確認';
+      const outdatedLabel = c.is_outdated ? '（舊版確認，需重新確認最新版）' : '';
+      const noteLabel = c.note ? ` — ${c.note}` : '';
+      left.textContent = `${c.member_name}：${stateLabel} (整理 v${c.summary_revision})${outdatedLabel}${noteLabel}`;
+      const right = document.createElement('small');
+      right.className = 'hint';
+      right.textContent = new Date(c.confirmed_at).toLocaleString();
+      li.append(left, right);
+      cList.append(li);
+    }
+  }
+}
+
+async function loadCollaboration(meetingId) {
+  try {
+    const collab = await api(`/api/meetings/${meetingId}/collaboration`);
+    if (current?.id !== meetingId) return;
+    renderCollaboration(collab);
+  } catch (error) {
+    if (current?.id !== meetingId) return;
+    if (error.status !== 404) collabStatus(`無法載入協作狀態：${error.message}`, true);
+  }
+}
+
+async function joinCurrentMeeting() {
+  if (busy || !current) return;
+  const name = requireMemberName();
+  if (!name) return;
+  const targetId = current.id;
+  setBusy(true);
+  try {
+    const collab = await api(`/api/meetings/${targetId}/participants`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ member_name: name }),
+    });
+    if (current?.id !== targetId) return;
+    renderCollaboration(collab);
+    collabStatus(`「${name}」已加入此會議協作。`);
+  } catch (error) {
+    if (current?.id !== targetId) return;
+    collabStatus(error.message, true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function leaveMeeting(targetName) {
+  if (busy || !current) return;
+  const targetId = current.id;
+  setBusy(true);
+  try {
+    const collab = await api(`/api/meetings/${targetId}/participants/${encodeURIComponent(targetName)}`, {
+      method: 'DELETE',
+      headers: { ...memberHeaders() },
+    });
+    if (current?.id !== targetId) return;
+    renderCollaboration(collab);
+    loadTodos();
+    collabStatus(targetName === currentMemberName() ? '你已離開此會議協作。' : `已移除成員「${targetName}」。`);
+  } catch (error) {
+    if (current?.id !== targetId) return;
+    collabStatus(error.message, true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function submitConfirmation(confStatus) {
+  if (busy || !current || !currentSummary) return;
+  const name = requireMemberName();
+  if (!name) return;
+  const targetId = current.id;
+  const sentRev = currentSummary.summary_revision;
+  const note = $('confirm-note')?.value.trim() || undefined;
+  setBusy(true);
+  try {
+    const collab = await api(`/api/meetings/${targetId}/confirmations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...memberHeaders() },
+      body: JSON.stringify({
+        member_name: name,
+        summary_revision: sentRev,
+        status: confStatus,
+        note,
+      }),
+    });
+    if (current?.id !== targetId) return;
+    if ($('confirm-note')) $('confirm-note').value = '';
+    renderCollaboration(collab);
+    loadTodos();
+    collabStatus(confStatus === 'confirmed'
+      ? `✅「${name}」已確認整理結果 (v${sentRev})。`
+      : `📝「${name}」已送出修改建議。`);
+  } catch (error) {
+    if (current?.id !== targetId) return;
+    collabStatus(error.message, true);
+    if (error.status === 409) await syncMeetingState(true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function revokeMyConfirmation() {
+  if (busy || !current) return;
+  const name = requireMemberName();
+  if (!name) return;
+  const targetId = current.id;
+  setBusy(true);
+  try {
+    const collab = await api(`/api/meetings/${targetId}/confirmations/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+      headers: { ...memberHeaders() },
+    });
+    if (current?.id !== targetId) return;
+    renderCollaboration(collab);
+    loadTodos();
+    collabStatus(`已撤回「${name}」的確認紀錄。`);
+  } catch (error) {
+    if (current?.id !== targetId) return;
+    collabStatus(error.message, true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+function isEditingCurrent() {
+  return Boolean(dirty || ($('summary-edit-form') && !$('summary-edit-form').hidden));
+}
+
+function editSnapshot() {
+  return {
+    dirty,
+    editingSummary: Boolean($('summary-edit-form') && !$('summary-edit-form').hidden),
+    title: $('title')?.value || '',
+    transcript: $('transcript')?.value || '',
+    editSummary: $('edit-summary-text')?.value || '',
+    editDecisions: $('edit-decisions-text')?.value || '',
+  };
+}
+
+function changedDuringFetch(before) {
+  const after = editSnapshot();
+  return (
+    (!before.dirty && after.dirty) ||
+    (!before.editingSummary && after.editingSummary) ||
+    after.title !== before.title ||
+    after.transcript !== before.transcript ||
+    (after.editingSummary && (after.editSummary !== before.editSummary || after.editDecisions !== before.editDecisions))
+  );
+}
+
+async function syncMeetingState(forceReload = false) {
+  if (!current || syncInFlight) return;
+  const targetId = current.id;
+  syncInFlight = true;
+  try {
+    const collab = await api(`/api/meetings/${targetId}/collaboration`);
+    if (!current || current.id !== targetId) return;
+    const remoteChanged = (
+      collab.meeting_revision !== current.revision ||
+      (collab.summary_revision ?? null) !== (currentSummary?.summary_revision ?? null)
+    );
+    if (remoteChanged) {
+      if (isEditingCurrent()) {
+        if (!forceReload || !window.confirm('目前有尚未儲存的原文或整理修改。載入最新版將捨棄未儲存變更，是否繼續？')) {
+          renderCollaboration(collab);
+          collabStatus('⚠️ 其他成員已更新會議原文或整理結果，已保留你的未儲存輸入；請先另存或手動處理衝突。', true);
+          return;
+        }
+      }
+      const beforeFetch = editSnapshot();
+      const latest = await api(`/api/meetings/${targetId}`);
+      if (!current || current.id !== targetId) return;
+      if (changedDuringFetch(beforeFetch) || (!forceReload && isEditingCurrent())) {
+        renderCollaboration(collab);
+        collabStatus('⚠️ 同步期間偵測到未儲存編輯，已保留你的輸入。', true);
+        return;
+      }
+      render(latest);
+      collabStatus('🔄 已同步其他成員的最新更新。');
+      loadTodos();
+      return;
+    }
+    const prevKey = JSON.stringify(currentCollaboration?.confirmations || []);
+    const nextKey = JSON.stringify(collab.confirmations || []);
+    renderCollaboration(collab);
+    if (prevKey !== nextKey) loadTodos();
+    if (forceReload) collabStatus('已與伺服器同步最新狀態。');
+    else if ($('collab-status')?.dataset.error === 'true') collabStatus('', false, { toast: false });
+  } catch (error) {
+    if (!current || current.id !== targetId) return;
+    if (error.status === 404) {
+      stopAutoSync();
+      collabStatus('⚠️ 此會議已被其他成員刪除；如有需要請先下載文字備份或另存新會議。', true);
+      loadList();
+      return;
+    }
+    if (forceReload) collabStatus(`同步失敗：${error.message}`, true);
+    else collabStatus(`⚠️ 自動同步失敗：${error.message}`, true, { toast: false });
+  } finally {
+    syncInFlight = false;
+  }
+}
+
+function stopAutoSync() {
+  if (syncTimer && typeof clearInterval === 'function') {
+    clearInterval(syncTimer);
+  }
+  syncTimer = null;
+}
+
+function startAutoSync() {
+  stopAutoSync();
+  if (typeof setInterval !== 'function' || !$('auto-sync')?.checked) return;
+  syncTimer = setInterval(() => {
+    if (current && !busy) syncMeetingState(false);
+  }, 3000);
+}
+
+$('save-member-btn').onclick = () => {
+  const name = currentMemberName();
+  if (name.length > 40) return status('成員名稱最多 40 字。', true);
+  try {
+    if (name) localStorage.setItem(MEMBER_NAME_KEY, name);
+    else localStorage.removeItem(MEMBER_NAME_KEY);
+    status(name ? `已切換目前身分為「${name}」。` : '已清除成員名稱。');
+    if (currentCollaboration) renderCollaboration(currentCollaboration);
+  } catch {
+    status('無法保存成員名稱至瀏覽器。', true);
+  }
+};
+$('join-meeting').onclick = joinCurrentMeeting;
+$('sync-now').onclick = async () => {
+  if (busy || !current) return;
+  setBusy(true);
+  try {
+    await syncMeetingState(true);
+  } finally {
+    setBusy(false);
+  }
+};
+$('auto-sync').onchange = () => {
+  if ($('auto-sync').checked && current) startAutoSync();
+  else stopAutoSync();
+};
+$('confirm-summary').onclick = () => submitConfirmation('confirmed');
+$('request-revision').onclick = () => submitConfirmation('needs_revision');
+$('revoke-confirmation').onclick = revokeMyConfirmation;
+
+readMemberName();
 readDraft(true);
 loadList();

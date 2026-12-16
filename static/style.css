@@ -63,7 +63,7 @@
 /* Module D: to-do overview */
 .todo-jump{display:block;width:100%;margin-top:12px}
 .todo-intro{margin:6px 0 0}
-.todo-filters{display:grid;grid-template-columns:auto minmax(140px,240px) auto;align-items:center;gap:12px}
+.todo-filters{display:grid;grid-template-columns:auto minmax(140px,240px) auto auto;align-items:center;gap:12px}
 .todo-filters label{margin:0}
 .todo-filters .form-select{margin:0}
 .todo-list{list-style:none;padding:0;margin:0}
@@ -77,4 +77,34 @@
 .todo-flag{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0 0 32px}
 .todo-action{padding:5px 10px;font-size:.85rem}
 #todo-status[data-error=true]{color:#a12626}
-@media(max-width:760px){.todo-filters{grid-template-columns:1fr}.todo-flag{margin-left:0}}
+@media(max-width:760px){.todo-filters{grid-template-columns:1fr}.todo-flag{margin-left:0}.header-actions,.member-identity{flex-wrap:wrap}header{height:auto;padding:12px 5vw;gap:10px;flex-wrap:wrap}}
+
+/* Module C: Collaboration & Shared Confirmation */
+.header-actions{display:flex;align-items:center;gap:12px}
+.member-identity{display:flex;align-items:center;gap:8px}
+.member-identity label{margin:0;font-size:.85rem;white-space:nowrap}
+.member-identity input{width:140px;padding:6px 10px;font-size:.875rem}
+.member-identity button{padding:6px 10px;font-size:.875rem;white-space:nowrap}
+.collab-card{margin-top:24px;padding:20px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:12px}
+.collab-card h3{margin:0 10px 0 0;font-size:1.1rem;color:#173c5b;display:inline-block}
+.collab-participants{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:14px}
+.collab-label{font-size:.9rem;font-weight:600;color:#334155}
+.participants-list{display:flex;flex-wrap:wrap;gap:8px}
+.participant-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:16px;background:#e2e8f0;color:#1e293b;font-size:.85rem;font-weight:500}
+.participant-chip-self{background:#dbeafe;color:#1e40af;border:1px solid #93c5fd}
+.chip-remove{background:transparent;border:0;padding:0 2px;font-size:.85rem;color:#475569;cursor:pointer;line-height:1}
+.chip-remove:hover{color:#b91c1c;background:transparent}
+.confirm-controls{display:flex;flex-direction:column;gap:10px;margin:12px 0}
+.confirm-actions{display:flex;flex-wrap:wrap;gap:8px}
+.confirmations-list{list-style:none;padding:0;margin:12px 0 0}
+.confirmation-item{padding:8px 12px;border-radius:8px;background:white;border:1px solid #e2e8f0;margin-bottom:8px;font-size:.9rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
+.confirmation-outdated{opacity:.72;border-style:dashed}
+#collab-status{margin:10px 0 0}
+#collab-status[data-error=true]{color:#a12626}
+
+/* Toast Notifications */
+.toast-container{position:fixed;top:20px;right:20px;z-index:1000;display:flex;flex-direction:column;gap:10px;max-width:360px;width:calc(100vw - 40px);pointer-events:none}
+.toast{pointer-events:auto;padding:12px 16px;border-radius:10px;background:#173c5b;color:white;box-shadow:0 8px 24px rgba(15,23,42,.18);font-size:.92rem;line-height:1.45;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;border-left:4px solid #38bdf8}
+.toast-error{background:#7f1d1d;border-left-color:#fca5a5}
+.toast-close{background:transparent;border:0;color:inherit;opacity:.8;padding:0;font-size:1.1rem;line-height:1;cursor:pointer}
+.toast-close:hover{opacity:1;background:transparent}
