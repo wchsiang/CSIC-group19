@@ -438,8 +438,10 @@ $('clear-settings-btn').onclick = () => {
 async function loadSummary(meetingId) {
   try {
     const data = await api(`/api/meetings/${meetingId}/summary`);
+    if (current?.id !== meetingId) return;
     renderSummary(data);
   } catch (error) {
+    if (current?.id !== meetingId) return;
     if (error.status === 404) {
       currentSummary = null;
       $('summary-content').hidden = true;
@@ -534,22 +536,29 @@ $('generate-summary').onclick = async () => {
   const providerLabel = settings.provider === 'claude' ? 'Claude' : (settings.provider === 'gemini' ? 'Gemini' : (settings.provider === 'openai' ? 'OpenAI' : '本機離線規則'));
   status(`正在透過 ${providerLabel} 分析並整理會議逐字稿…`, false, { toast: false });
 
+  const targetId = current.id;
   try {
     const payload = (settings.provider !== 'heuristic' && settings.api_key) ? {
       provider: settings.provider,
       api_key: settings.api_key,
-      model: settings.model || undefined
-    } : { provider: settings.provider };
+      model: settings.model || undefined,
+      summary_revision: currentSummary?.summary_revision
+    } : {
+      provider: settings.provider,
+      summary_revision: currentSummary?.summary_revision
+    };
 
-    const summary = await api(`/api/meetings/${current.id}/summary`, {
+    const summary = await api(`/api/meetings/${targetId}/summary`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...memberHeaders() },
       body: JSON.stringify(payload)
     });
+    if (current?.id !== targetId) return;
     renderSummary(summary);
     loadTodos();
     status(`已完成 AI 會議整理（${summary.provider || providerLabel}）。`);
   } catch (error) {
+    if (current?.id !== targetId) return;
     status(error.message, true);
   } finally {
     setBusy(false);
@@ -651,10 +660,11 @@ $('save-summary-edit').onclick = async () => {
     action_items.push(tr.dataset?.id ? { id: tr.dataset.id, assignee, task, due } : { assignee, task, due });
   }
 
+  const targetId = current.id;
   setBusy(true);
   status('正在儲存人工微調的摘要與待辦…', false, { toast: false });
   try {
-    const updated = await api(`/api/meetings/${current.id}/summary`, {
+    const updated = await api(`/api/meetings/${targetId}/summary`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...memberHeaders() },
       body: JSON.stringify({
@@ -666,10 +676,12 @@ $('save-summary-edit').onclick = async () => {
         updated_by: currentMemberName() || undefined
       })
     });
+    if (current?.id !== targetId) return;
     renderSummary(updated);
     loadTodos();
     status('已成功儲存人工微調的會議摘要與待辦事項。');
   } catch (error) {
+    if (current?.id !== targetId) return;
     status(error.message, true);
     if (error.status === 409) collabStatus(error.message, true);
   } finally {
@@ -974,8 +986,10 @@ function renderCollaboration(collab) {
 async function loadCollaboration(meetingId) {
   try {
     const collab = await api(`/api/meetings/${meetingId}/collaboration`);
+    if (current?.id !== meetingId) return;
     renderCollaboration(collab);
   } catch (error) {
+    if (current?.id !== meetingId) return;
     if (error.status !== 404) collabStatus(`無法載入協作狀態：${error.message}`, true);
   }
 }
@@ -984,16 +998,19 @@ async function joinCurrentMeeting() {
   if (busy || !current) return;
   const name = requireMemberName();
   if (!name) return;
+  const targetId = current.id;
   setBusy(true);
   try {
-    const collab = await api(`/api/meetings/${current.id}/participants`, {
+    const collab = await api(`/api/meetings/${targetId}/participants`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ member_name: name }),
     });
+    if (current?.id !== targetId) return;
     renderCollaboration(collab);
     collabStatus(`「${name}」已加入此會議協作。`);
   } catch (error) {
+    if (current?.id !== targetId) return;
     collabStatus(error.message, true);
   } finally {
     setBusy(false);
@@ -1002,16 +1019,19 @@ async function joinCurrentMeeting() {
 
 async function leaveMeeting(targetName) {
   if (busy || !current) return;
+  const targetId = current.id;
   setBusy(true);
   try {
-    const collab = await api(`/api/meetings/${current.id}/participants/${encodeURIComponent(targetName)}`, {
+    const collab = await api(`/api/meetings/${targetId}/participants/${encodeURIComponent(targetName)}`, {
       method: 'DELETE',
       headers: { ...memberHeaders() },
     });
+    if (current?.id !== targetId) return;
     renderCollaboration(collab);
     loadTodos();
     collabStatus(targetName === currentMemberName() ? '你已離開此會議協作。' : `已移除成員「${targetName}」。`);
   } catch (error) {
+    if (current?.id !== targetId) return;
     collabStatus(error.message, true);
   } finally {
     setBusy(false);
@@ -1022,26 +1042,30 @@ async function submitConfirmation(confStatus) {
   if (busy || !current || !currentSummary) return;
   const name = requireMemberName();
   if (!name) return;
+  const targetId = current.id;
+  const sentRev = currentSummary.summary_revision;
   const note = $('confirm-note')?.value.trim() || undefined;
   setBusy(true);
   try {
-    const collab = await api(`/api/meetings/${current.id}/confirmations`, {
+    const collab = await api(`/api/meetings/${targetId}/confirmations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...memberHeaders() },
       body: JSON.stringify({
         member_name: name,
-        summary_revision: currentSummary.summary_revision,
+        summary_revision: sentRev,
         status: confStatus,
         note,
       }),
     });
+    if (current?.id !== targetId) return;
     if ($('confirm-note')) $('confirm-note').value = '';
     renderCollaboration(collab);
     loadTodos();
     collabStatus(confStatus === 'confirmed'
-      ? `✅「${name}」已確認整理結果 (v${currentSummary.summary_revision})。`
+      ? `✅「${name}」已確認整理結果 (v${sentRev})。`
       : `📝「${name}」已送出修改建議。`);
   } catch (error) {
+    if (current?.id !== targetId) return;
     collabStatus(error.message, true);
     if (error.status === 409) await syncMeetingState(true);
   } finally {
@@ -1053,40 +1077,55 @@ async function revokeMyConfirmation() {
   if (busy || !current) return;
   const name = requireMemberName();
   if (!name) return;
+  const targetId = current.id;
   setBusy(true);
   try {
-    const collab = await api(`/api/meetings/${current.id}/confirmations/${encodeURIComponent(name)}`, {
+    const collab = await api(`/api/meetings/${targetId}/confirmations/${encodeURIComponent(name)}`, {
       method: 'DELETE',
       headers: { ...memberHeaders() },
     });
+    if (current?.id !== targetId) return;
     renderCollaboration(collab);
     loadTodos();
     collabStatus(`已撤回「${name}」的確認紀錄。`);
   } catch (error) {
+    if (current?.id !== targetId) return;
     collabStatus(error.message, true);
   } finally {
     setBusy(false);
   }
 }
 
+function isEditingCurrent() {
+  return Boolean(dirty || ($('summary-edit-form') && !$('summary-edit-form').hidden));
+}
+
 async function syncMeetingState(forceReload = false) {
   if (!current || syncInFlight) return;
+  const targetId = current.id;
   syncInFlight = true;
   try {
-    const collab = await api(`/api/meetings/${current.id}/collaboration`);
-    if (!current || current.id !== collab.meeting_id) return;
+    const collab = await api(`/api/meetings/${targetId}/collaboration`);
+    if (!current || current.id !== targetId) return;
     const remoteChanged = (
       collab.meeting_revision !== current.revision ||
       (collab.summary_revision ?? null) !== (currentSummary?.summary_revision ?? null)
     );
     if (remoteChanged) {
-      const editingSummary = $('summary-edit-form') && !$('summary-edit-form').hidden;
-      if (!forceReload && (dirty || editingSummary)) {
+      if (isEditingCurrent()) {
+        if (!forceReload || !window.confirm('目前有尚未儲存的原文或整理修改。載入最新版將捨棄未儲存變更，是否繼續？')) {
+          renderCollaboration(collab);
+          collabStatus('⚠️ 其他成員已更新會議原文或整理結果，已保留你的未儲存輸入；請先另存或手動處理衝突。', true);
+          return;
+        }
+      }
+      const latest = await api(`/api/meetings/${targetId}`);
+      if (!current || current.id !== targetId) return;
+      if (!forceReload && isEditingCurrent()) {
         renderCollaboration(collab);
-        collabStatus('⚠️ 其他成員已更新會議原文或整理結果，儲存前請留意版本衝突或同步最新版。', true);
+        collabStatus('⚠️ 同步期間偵測到未儲存編輯，已保留你的輸入。', true);
         return;
       }
-      const latest = await api(`/api/meetings/${current.id}`);
       render(latest);
       collabStatus('🔄 已同步其他成員的最新更新。');
       loadTodos();
@@ -1097,8 +1136,17 @@ async function syncMeetingState(forceReload = false) {
     renderCollaboration(collab);
     if (prevKey !== nextKey) loadTodos();
     if (forceReload) collabStatus('已與伺服器同步最新狀態。');
+    else if ($('collab-status')?.dataset.error === 'true') collabStatus('', false, { toast: false });
   } catch (error) {
+    if (!current || current.id !== targetId) return;
+    if (error.status === 404) {
+      stopAutoSync();
+      collabStatus('⚠️ 此會議已被其他成員刪除；如有需要請先下載文字備份或另存新會議。', true);
+      loadList();
+      return;
+    }
     if (forceReload) collabStatus(`同步失敗：${error.message}`, true);
+    else collabStatus(`⚠️ 自動同步失敗：${error.message}`, true, { toast: false });
   } finally {
     syncInFlight = false;
   }

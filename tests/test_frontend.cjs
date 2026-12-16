@@ -385,3 +385,80 @@ test('toast notifications appear for member switch and skip typing indicators', 
   assert.ok(fetched.some(([url, method]) => url === '/api/action-items' && method === 'GET'));
   assert.equal(toasts.length, 2);
 });
+
+test('manual sync and 409 reload confirm before discarding unsaved edits', async () => {
+  const {element: e, context} = browser();
+  vm.runInContext("current = {id: 'm1', revision: 1, title: 'T', transcript: '本地未存', updated_at: '2026-12-15T00:00:00Z'}; currentSummary = {summary_revision: 1}; dirty = true;", context);
+  e('transcript').value = '本地未存';
+  e('member-name-input').value = '小明';
+  context.window.confirm = () => false;
+  context.fetch = async (url, options) => {
+    if (url === '/api/meetings/m1/confirmations' && options?.method === 'POST') {
+      return {ok: false, status: 409, json: async () => ({error: '整理結果已更新'})};
+    }
+    if (url === '/api/meetings/m1/collaboration') {
+      return {ok: true, json: async () => ({
+        meeting_id: 'm1', meeting_revision: 2, summary_revision: 2,
+        participants: [], confirmations: [],
+        consensus: {status: 'unconfirmed', confirmed_count: 0, required_count: 2, is_confirmed: false},
+      })};
+    }
+    return {ok: true, json: async () => ({id: 'm1', revision: 2, title: 'T', transcript: '遠端新版', updated_at: '2026-12-15T00:02:00Z'})};
+  };
+
+  await context.syncMeetingState(true);
+  assert.equal(e('transcript').value, '本地未存');
+  assert.equal(e('collab-status').dataset.error, 'true');
+
+  await context.submitConfirmation('confirmed');
+  assert.equal(e('transcript').value, '本地未存');
+
+  vm.runInContext('dirty = false;', context);
+  e('summary-edit-form').hidden = false;
+  e('edit-summary-text').value = '編輯中的摘要';
+  await context.syncMeetingState(true);
+  assert.equal(e('summary-edit-form').hidden, false);
+  assert.equal(e('edit-summary-text').value, '編輯中的摘要');
+});
+
+test('stale async responses do not overwrite switched meeting and 404/error sync states are reported', async () => {
+  const {element: e, context} = browser();
+  vm.runInContext("current = {id: 'm1', revision: 1, title: 'M1', transcript: '一', updated_at: '2026-12-15T00:00:00Z'}; currentSummary = {summary_revision: 1};", context);
+  e('transcript').value = '一';
+  context.fetch = async (url) => {
+    if (url === '/api/meetings/m1/collaboration') {
+      return {ok: true, json: async () => ({
+        meeting_id: 'm1', meeting_revision: 2, summary_revision: 1,
+        participants: [], confirmations: [],
+        consensus: {status: 'stale', confirmed_count: 0, required_count: 2, is_confirmed: false},
+      })};
+    }
+    if (url === '/api/meetings/m1') {
+      vm.runInContext("current = {id: 'm2', revision: 1, title: 'M2', transcript: '二', updated_at: '2026-12-15T00:01:00Z'};", context);
+      e('transcript').value = '二';
+      return {ok: true, json: async () => ({id: 'm1', revision: 2, title: 'M1', transcript: '舊會議更新', updated_at: '2026-12-15T00:02:00Z'})};
+    }
+    return {ok: true, json: async () => ({meetings: []})};
+  };
+  await context.syncMeetingState(false);
+  assert.equal(vm.runInContext('current.id', context), 'm2');
+  assert.equal(e('transcript').value, '二');
+
+  context.fetch = async () => ({ok: false, status: 500, json: async () => ({error: '伺服器錯誤'})});
+  await context.syncMeetingState(false);
+  assert.equal(e('collab-status').dataset.error, 'true');
+  assert.match(e('collab-status').textContent, /自動同步失敗/);
+
+  let listed = 0;
+  context.fetch = async (url) => {
+    if (url === '/api/meetings') listed++;
+    if (url === '/api/meetings/m2/collaboration') {
+      return {ok: false, status: 404, json: async () => ({error: '找不到會議。'})};
+    }
+    return {ok: true, json: async () => ({meetings: []})};
+  };
+  await context.syncMeetingState(false);
+  assert.equal(e('collab-status').dataset.error, 'true');
+  assert.match(e('collab-status').textContent, /已被其他成員刪除/);
+  assert.ok(listed >= 1);
+});

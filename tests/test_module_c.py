@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -353,6 +354,72 @@ class ModuleCTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(rejoined['consensus']['confirmed_count'], 1)
         self.assertFalse(rejoined['consensus']['is_confirmed'])
+
+    def test_missing_actor_is_rejected_for_collaborative_operations(self):
+        meeting, _ = self.create_meeting_with_summary()
+        mid = meeting['id']
+        self.request(f'/api/meetings/{mid}/participants', 'POST', {'member_name': '小明'})
+        self.request(f'/api/meetings/{mid}/participants', 'POST', {'member_name': '小華'})
+        self.request(f'/api/meetings/{mid}/confirmations', 'POST', {
+            'member_name': '小明', 'summary_revision': 1, 'status': 'confirmed',
+        })
+
+        # Missing actor on delete, kick, revoke, edit summary, regenerate summary -> 403.
+        self.assertEqual(self.request(f'/api/meetings/{mid}', 'DELETE', {'revision': 1})[0], 403)
+        self.assertEqual(self.request(f"/api/meetings/{mid}/participants/{quote('小華')}", 'DELETE')[0], 403)
+        self.assertEqual(self.request(f"/api/meetings/{mid}/confirmations/{quote('小明')}", 'DELETE')[0], 403)
+        self.assertEqual(self.request(f'/api/meetings/{mid}/summary', 'PUT', {
+            'summary': '匿名竄改', 'decisions': [], 'action_items': [], 'summary_revision': 1,
+        })[0], 403)
+        self.assertEqual(self.request(f'/api/meetings/{mid}/summary', 'POST', {
+            'provider': 'heuristic', 'summary_revision': 1,
+        })[0], 403)
+
+        # Spoofing another member via mismatched X-Member-Name header -> 403.
+        self.assertEqual(self.request(
+            f'/api/meetings/{mid}/confirmations', 'POST',
+            {'member_name': '小明', 'summary_revision': 1, 'status': 'confirmed'},
+            **{'X-Member-Name': quote('小華')},
+        )[0], 403)
+
+    def test_collaborative_edit_requires_revision_and_serializes_concurrent_writes(self):
+        meeting, _ = self.create_meeting_with_summary()
+        mid = meeting['id']
+        self.request(f'/api/meetings/{mid}/participants', 'POST', {'member_name': '小明'})
+        self.request(f'/api/meetings/{mid}/participants', 'POST', {'member_name': '小華'})
+
+        # Omitting summary_revision when editing/regenerating an existing collaborative summary -> 400.
+        self.assertEqual(self.request(f'/api/meetings/{mid}/summary', 'PUT', {
+            'summary': '缺少版本', 'decisions': [], 'action_items': [], 'updated_by': '小明',
+        })[0], 400)
+        self.assertEqual(self.request(f'/api/meetings/{mid}/summary', 'POST', {
+            'provider': 'heuristic', 'updated_by': '小明',
+        })[0], 400)
+
+        # Concurrent PUT edits on the same summary_revision=1 cannot both succeed.
+        barrier = threading.Barrier(2)
+
+        def concurrent_edit(member_name):
+            barrier.wait(timeout=5)
+            return self.request(f'/api/meetings/{mid}/summary', 'PUT', {
+                'summary': f'{member_name} 的並發修改',
+                'decisions': [],
+                'action_items': [],
+                'summary_revision': 1,
+                'updated_by': member_name,
+            })
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res_a = pool.submit(concurrent_edit, '小明')
+            res_b = pool.submit(concurrent_edit, '小華')
+            status_a, body_a = res_a.result()
+            status_b, body_b = res_b.result()
+
+        self.assertEqual(sorted([status_a, status_b]), [200, 409])
+        winner = body_a if status_a == 200 else body_b
+        current = self.request(f'/api/meetings/{mid}/summary')[1]
+        self.assertEqual(current['summary_revision'], 2)
+        self.assertEqual(current['summary'], winner['summary'])
 
 
 if __name__ == '__main__':
