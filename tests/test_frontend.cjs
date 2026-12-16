@@ -478,9 +478,12 @@ test('manual sync protects transcript and summary edits started while fetching l
         consensus: {status: 'stale', confirmed_count: 0, required_count: 2, is_confirmed: false},
       })};
     }
-    e('transcript').value = '同步期間剛輸入的文字';
-    e('transcript').input();
-    return {ok: true, json: async () => ({id: 'm1', revision: 2, title: 'T', transcript: '遠端覆蓋文字', updated_at: '2026-12-15T00:02:00Z'})};
+    if (url === '/api/meetings/m1') {
+      e('transcript').value = '同步期間剛輸入的文字';
+      e('transcript').input();
+      return {ok: true, json: async () => ({id: 'm1', revision: 2, title: 'T', transcript: '遠端覆蓋文字', updated_at: '2026-12-15T00:02:00Z'})};
+    }
+    return {ok: true, json: async () => ({items: [], meetings: []})};
   };
   await e('sync-now').onclick();
   assert.equal(e('transcript').value, '同步期間剛輸入的文字');
@@ -498,9 +501,12 @@ test('manual sync protects transcript and summary edits started while fetching l
         consensus: {status: 'unconfirmed', confirmed_count: 0, required_count: 2, is_confirmed: false},
       })};
     }
-    e('summary-edit-form').hidden = false;
-    e('edit-summary-text').value = '同步期間編輯摘要';
-    return {ok: true, json: async () => ({id: 'm1', revision: 2, title: 'T', transcript: '遠端新版', updated_at: '2026-12-15T00:03:00Z'})};
+    if (url === '/api/meetings/m1') {
+      e('summary-edit-form').hidden = false;
+      e('edit-summary-text').value = '同步期間編輯摘要';
+      return {ok: true, json: async () => ({id: 'm1', revision: 2, title: 'T', transcript: '遠端新版', updated_at: '2026-12-15T00:03:00Z'})};
+    }
+    return {ok: true, json: async () => ({items: [], meetings: []})};
   };
   await context.syncMeetingState(true);
   assert.equal(e('summary-edit-form').hidden, false);
