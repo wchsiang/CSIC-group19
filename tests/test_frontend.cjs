@@ -462,3 +462,48 @@ test('stale async responses do not overwrite switched meeting and 404/error sync
   assert.match(e('collab-status').textContent, /已被其他成員刪除/);
   assert.ok(listed >= 1);
 });
+
+test('manual sync protects transcript and summary edits started while fetching latest data', async () => {
+  const {element: e, context} = browser();
+  vm.runInContext("current = {id: 'm1', revision: 1, title: 'T', transcript: '舊版', updated_at: '2026-12-15T00:00:00Z'}; currentSummary = {summary_revision: 1};", context);
+  e('title').value = 'T';
+  e('transcript').value = '舊版';
+
+  // Case 1: user starts editing transcript while /api/meetings/m1 is in flight.
+  context.fetch = async (url) => {
+    if (url === '/api/meetings/m1/collaboration') {
+      return {ok: true, json: async () => ({
+        meeting_id: 'm1', meeting_revision: 2, summary_revision: 1,
+        participants: [], confirmations: [],
+        consensus: {status: 'stale', confirmed_count: 0, required_count: 2, is_confirmed: false},
+      })};
+    }
+    e('transcript').value = '同步期間剛輸入的文字';
+    e('transcript').input();
+    return {ok: true, json: async () => ({id: 'm1', revision: 2, title: 'T', transcript: '遠端覆蓋文字', updated_at: '2026-12-15T00:02:00Z'})};
+  };
+  await e('sync-now').onclick();
+  assert.equal(e('transcript').value, '同步期間剛輸入的文字');
+  assert.equal(e('collab-status').dataset.error, 'true');
+  assert.equal(e('transcript').disabled, false);
+
+  // Case 2: user opens summary edit form while /api/meetings/m1 is in flight.
+  vm.runInContext('dirty = false;', context);
+  e('transcript').value = '舊版';
+  context.fetch = async (url) => {
+    if (url === '/api/meetings/m1/collaboration') {
+      return {ok: true, json: async () => ({
+        meeting_id: 'm1', meeting_revision: 2, summary_revision: 2,
+        participants: [], confirmations: [],
+        consensus: {status: 'unconfirmed', confirmed_count: 0, required_count: 2, is_confirmed: false},
+      })};
+    }
+    e('summary-edit-form').hidden = false;
+    e('edit-summary-text').value = '同步期間編輯摘要';
+    return {ok: true, json: async () => ({id: 'm1', revision: 2, title: 'T', transcript: '遠端新版', updated_at: '2026-12-15T00:03:00Z'})};
+  };
+  await context.syncMeetingState(true);
+  assert.equal(e('summary-edit-form').hidden, false);
+  assert.equal(e('edit-summary-text').value, '同步期間編輯摘要');
+  assert.equal(e('collab-status').dataset.error, 'true');
+});

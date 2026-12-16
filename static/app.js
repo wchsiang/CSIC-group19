@@ -1100,6 +1100,28 @@ function isEditingCurrent() {
   return Boolean(dirty || ($('summary-edit-form') && !$('summary-edit-form').hidden));
 }
 
+function editSnapshot() {
+  return {
+    dirty,
+    editingSummary: Boolean($('summary-edit-form') && !$('summary-edit-form').hidden),
+    title: $('title')?.value || '',
+    transcript: $('transcript')?.value || '',
+    editSummary: $('edit-summary-text')?.value || '',
+    editDecisions: $('edit-decisions-text')?.value || '',
+  };
+}
+
+function changedDuringFetch(before) {
+  const after = editSnapshot();
+  return (
+    (!before.dirty && after.dirty) ||
+    (!before.editingSummary && after.editingSummary) ||
+    after.title !== before.title ||
+    after.transcript !== before.transcript ||
+    (after.editingSummary && (after.editSummary !== before.editSummary || after.editDecisions !== before.editDecisions))
+  );
+}
+
 async function syncMeetingState(forceReload = false) {
   if (!current || syncInFlight) return;
   const targetId = current.id;
@@ -1119,9 +1141,10 @@ async function syncMeetingState(forceReload = false) {
           return;
         }
       }
+      const beforeFetch = editSnapshot();
       const latest = await api(`/api/meetings/${targetId}`);
       if (!current || current.id !== targetId) return;
-      if (!forceReload && isEditingCurrent()) {
+      if (changedDuringFetch(beforeFetch) || (!forceReload && isEditingCurrent())) {
         renderCollaboration(collab);
         collabStatus('⚠️ 同步期間偵測到未儲存編輯，已保留你的輸入。', true);
         return;
@@ -1180,7 +1203,15 @@ $('save-member-btn').onclick = () => {
   }
 };
 $('join-meeting').onclick = joinCurrentMeeting;
-$('sync-now').onclick = () => syncMeetingState(true);
+$('sync-now').onclick = async () => {
+  if (busy || !current) return;
+  setBusy(true);
+  try {
+    await syncMeetingState(true);
+  } finally {
+    setBusy(false);
+  }
+};
 $('auto-sync').onchange = () => {
   if ($('auto-sync').checked && current) startAutoSync();
   else stopAutoSync();
