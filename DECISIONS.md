@@ -113,3 +113,11 @@ Led by: 莊沐學（以 Claude Code 協助實作，見 `docs/prompt_log.md`）�
   4. **相容性權限檢查**：保留不帶成員身分的既有 API 呼叫完全相容；當會議已有加入成員且請求帶有 `X-Member-Name` 或 `updated_by` 時，未加入成員不可編修整理結果，非本人或非主持人（`host`）不可撤回他人確認、移除他人或刪除會議（403）。
   5. **與 D 模組整合**：`GET /api/action-items` 附帶 `meeting_confirmed`、`confirmed_count`、`confirmed_by` 並支援 `?confirmed=true|false` 篩選；前端待辦總覽新增「只顯示已共同確認」篩選並切換顯示「✅ 已共同確認」／「⏳ 等待共同確認」標籤。
 - 證據：`app.py`、`static/index.html`、`static/app.js`、`static/style.css`、`tests/test_module_c.py`、`tests/test_frontend.cjs`、`docs/module_c.md`。
+
+## 2026-12-16｜Gemini 長逐字稿的回應與重試（待審查）
+
+完整逐字稿曾遇到讀取逾時。實測也觀察到 HTTP 503 和串流開始後的 503。19,897 字元的同一份原稿在單次請求成功時用了 5,140 個輸入 tokens，耗時約 4 秒。每個長度僅測一次，無法據此推估成功率。
+
+保留完整上下文，讓後段更正能與前段討論一起解讀。分段後重新合併會增加請求數與跨段決策核對成本。後端接收串流，只在取得 STOP 且解析出非空摘要後回傳完整結果。兩種 503 共用最多三次嘗試，重試前捨棄前次片段。重試可能增加延遲與用量。摘要的 180 秒為單次網路操作的逾時設定，整體等待可能更久。
+
+連線測試只要求小型 JSON 回覆，採 60 秒逾時。通過連線測試不保證長文生成一定成功。摘要提示詞不變。證據見 summarizer.py、tests/test_module_b.py 和 docs/prompt_log.md。
