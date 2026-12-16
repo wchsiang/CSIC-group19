@@ -5,6 +5,7 @@ Python standard library only.
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -58,9 +59,76 @@ def _parse_json_from_llm(raw: str) -> dict:
 
 
 def _call_gemini(transcript: str, title: str, api_key: str, model: str = None) -> dict:
-    model_name = model or "gemini-3.5-flash"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
     prompt = PROMPT_TEMPLATE.format(title=title, transcript=transcript)
+    return _gemini_json(prompt, api_key, model, stream=True)
+
+
+class _StreamBusy(ValueError):
+    pass
+
+
+def _read_gemini_stream(resp):
+    chunks = []
+    finish = None
+    version = None
+    for line in resp:
+        if not line.startswith(b"data:"):
+            continue
+        event = json.loads(line[5:].strip())
+        version = event.get("modelVersion") or version
+        if "error" in event:
+            if str(event["error"].get("code")) == "503":
+                raise _StreamBusy("Gemini 串流暫時無法服務（503）。請稍後重試。")
+            raise ValueError(event["error"].get("message", "Gemini 串流錯誤"))
+        for candidate in event.get("candidates", []):
+            if candidate.get("index", 0) != 0:
+                continue
+            finish = candidate.get("finishReason", finish)
+            for part in candidate.get("content", {}).get("parts", []):
+                if not part.get("thought") and part.get("text"):
+                    chunks.append(part["text"])
+    if finish != "STOP" or not chunks:
+        raise ValueError(f"Gemini 摘要未完成（{finish or '連線中斷'}），未儲存。")
+    result = _parse_json_from_llm("".join(chunks))
+    if not result["summary"]:
+        raise ValueError("Gemini 未回傳摘要，請重新產生。")
+    if version:
+        result["model"] = version
+    return result
+
+
+def _open_gemini(req, timeout):
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _request_gemini(req, timeout, stream):
+    # Share one attempt budget across HTTP and streamed 503s.
+    for delay in (2, 4, None):
+        try:
+            with _open_gemini(req, timeout) as resp:
+                if stream:
+                    return _read_gemini_stream(resp)
+                data = json.loads(resp.read().decode("utf-8"))
+                return _parse_json_from_llm(data["candidates"][0]["content"]["parts"][0]["text"])
+        except _StreamBusy:
+            if delay is None:
+                raise
+            time.sleep(delay)
+        except urllib.error.HTTPError as err:
+            if err.code != 503 or delay is None:
+                raise
+            retry_after = err.headers.get("Retry-After") if err.headers else None
+            if retry_after and (not retry_after.isdigit() or int(retry_after) > 30):
+                raise
+            err.close()
+            time.sleep(max(delay, int(retry_after or 0)))
+
+
+def _gemini_json(prompt, api_key, model, *, stream=False):
+    model_name = model or "gemini-3.5-flash"
+    method = "streamGenerateContent?alt=sse" if stream else "generateContent"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:{method}"
+    timeout = 180 if stream else 60
     req_body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -71,20 +139,24 @@ def _call_gemini(transcript: str, title: str, api_key: str, model: str = None) -
     req = urllib.request.Request(
         url,
         data=json.dumps(req_body).encode("utf-8"),
-        headers={"Content-Type": "application/json"}
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key}
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-            return _parse_json_from_llm(raw_text)
+        return _request_gemini(req, timeout, stream)
     except urllib.error.HTTPError as err:
+        if err.code == 503:
+            err.close()
+            raise ValueError(f"Gemini 模型 {model_name} 暫時無法服務（503）。請稍後重試，或在 AI 模型設定中改用其他模型。") from err
         err_body = err.read().decode("utf-8", errors="replace")
         try:
             msg = json.loads(err_body).get("error", {}).get("message", err_body)
         except Exception:
             msg = err_body
         raise ValueError(f"Gemini API 錯誤 ({err.code}): {msg}")
+    except TimeoutError as err:
+        raise ValueError(f"等待 Gemini 回應逾時（{timeout} 秒）。請稍後再試，或檢查網路連線。") from err
+    except ValueError:
+        raise
     except Exception as err:
         raise ValueError(f"Gemini 連線異常: {str(err)}")
 
@@ -171,7 +243,7 @@ def test_llm_connection(provider: str, api_key: str, model: str = None) -> dict:
     test_transcript = "小明：明天早上九點開會確認分工。"
     test_title = "連線測試"
     if p == "gemini":
-        _call_gemini(test_transcript, test_title, api_key.strip(), model)
+        _gemini_json('Return only {"ok":true}.', api_key.strip(), model)
     elif p == "claude":
         _call_claude(test_transcript, test_title, api_key.strip(), model)
     elif p == "openai":
@@ -201,8 +273,8 @@ def analyze_transcript(transcript: str, title: str = "", provider: str = None, a
 
         if chosen == "gemini":
             res = _call_gemini(transcript, title, api_key.strip(), model)
-            res["provider"] = "Google Gemini"
-            res["model"] = model or "gemini-3.5-flash"
+            res.setdefault("model", model or "gemini-3.5-flash")
+            res["provider"] = f"Google Gemini（{res['model']}）"
             return res
         elif chosen == "claude":
             res = _call_claude(transcript, title, api_key.strip(), model)
@@ -227,8 +299,8 @@ def analyze_transcript(transcript: str, title: str = "", provider: str = None, a
     if env_gemini and (not provider or provider == "gemini"):
         try:
             res = _call_gemini(transcript, title, env_gemini.strip(), model)
-            res["provider"] = "Google Gemini (環境變數)"
-            res["model"] = model or "gemini-3.5-flash"
+            res.setdefault("model", model or "gemini-3.5-flash")
+            res["provider"] = f"Google Gemini（{res['model']}，環境變數）"
             return res
         except Exception:
             pass

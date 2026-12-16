@@ -222,6 +222,68 @@ class ModuleBTest(unittest.TestCase):
         )
         self.assertEqual(status, 403)
 
+    def test_gemini_retries_only_temporary_unavailability(self):
+        def busy():
+            return HTTPError("https://example.invalid", 503, "busy", {}, None)
+
+        reply = {"candidates": [{"content": {"parts": [{"text": '{"ok":true}'}]}}]}
+        with patch("summarizer.time.sleep") as sleep, patch("urllib.request.urlopen") as send:
+            send.side_effect = [busy(), busy(), mock_http_response(reply)]
+            self.assertTrue(test_llm_connection("gemini", "fake")["ok"])
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 4])
+            send.side_effect = [busy(), busy(), busy()]
+            with self.assertRaisesRegex(ValueError, "503"):
+                _call_gemini("逐字稿", "標題", "fake")
+            send.side_effect = [HTTPError("https://example.invalid", 403, "denied", {}, None)]
+            with self.assertRaisesRegex(ValueError, "403"):
+                test_llm_connection("gemini", "fake")
+
+    def test_stream_retry_discards_partial_text_and_shares_http_budget(self):
+        def stream(*lines):
+            response = MagicMock()
+            response.__enter__.return_value = lines
+            return response
+
+        partial = b'data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}'
+        busy = b'data: {"error":{"code":503}}'
+        done = b'data: {"candidates":[{"content":{"parts":[{"text":"{\\"summary\\":\\"ok\\"}"}]},"finishReason":"STOP"}]}'
+        with patch("summarizer.time.sleep"), patch("urllib.request.urlopen") as send:
+            send.side_effect = [stream(partial, busy), stream(done)]
+            self.assertEqual(_call_gemini("a", "b", "fake")["summary"], "ok")
+            send.side_effect = [stream(busy), HTTPError("test", 503, "busy", {}, None), stream(busy)]
+            with self.assertRaisesRegex(ValueError, "503"):
+                _call_gemini("a", "b", "fake")
+
+    def test_gemini_stream_uses_reported_version_and_keeps_key_out_of_url(self):
+        event = {"modelVersion": "reported-version", "candidates": [{
+            "finishReason": "STOP", "content": {"parts": [
+                {"thought": True, "text": "ignore"},
+                {"text": json.dumps({"summary": "摘要"})}
+            ]}
+        }]}
+        response = MagicMock()
+        response.__enter__.return_value = [b"data: " + json.dumps(event).encode()]
+        with patch("urllib.request.urlopen", return_value=response) as send:
+            result = analyze_transcript("逐字稿", "標題", provider="gemini",
+                                        api_key="fake-key", model="requested-model")
+        request = send.call_args.args[0]
+        self.assertNotIn("fake-key", request.full_url)
+        self.assertEqual(request.get_header("X-goog-api-key"), "fake-key")
+        self.assertEqual(result["summary"], "摘要")
+        self.assertIn("reported-version", result["provider"])
+
+    def test_gemini_probe(self):
+        reply = {"candidates": [{"content": {"parts": [{"text": '{"ok":true}'}]}}]}
+        with patch('urllib.request.urlopen', return_value=mock_http_response(reply)) as send:
+            self.assertTrue(test_llm_connection("gemini", "fake", "demo-model")["ok"])
+            request = send.call_args.args[0]
+            self.assertIn("/demo-model:", request.full_url)
+            self.assertEqual(send.call_args.kwargs["timeout"], 60)
+            self.assertNotIn("小明", json.loads(request.data)["contents"][0]["parts"][0]["text"])
+        with patch('urllib.request.urlopen', side_effect=TimeoutError()):
+            with self.assertRaisesRegex(ValueError, "逾時"):
+                test_llm_connection("gemini", "fake")
+
     def test_test_llm_endpoint(self):
         # 1. Missing key
         status, res = self.request('/api/test-llm', 'POST', {'provider': 'gemini', 'api_key': ''})
@@ -248,15 +310,20 @@ class ModuleBTest(unittest.TestCase):
         }
 
         # 1. Test Gemini parsing
-        gemini_raw = {
-            "candidates": [{
-                "content": {
-                    "parts": [{"text": json.dumps(expected_json)}]
-                }
-            }]
-        }
-        with patch('urllib.request.urlopen', return_value=mock_http_response(gemini_raw)):
+        def event(text, **fields):
+            candidate = {"content": {"parts": [{"text": text}]}, **fields}
+            return b"data: " + json.dumps({"candidates": [candidate]}).encode() + b"\n"
+
+        raw = json.dumps(expected_json, ensure_ascii=False)
+        response = MagicMock()
+        response.__enter__.return_value = [event(raw[:15]), b"\n", event(raw[15:], finishReason="STOP")]
+        with patch('urllib.request.urlopen', return_value=response) as send:
             res_gemini = _call_gemini("逐字稿", "標題", "AIzaTest")
+            self.assertIn("streamGenerateContent?alt=sse", send.call_args.args[0].full_url)
+            self.assertEqual(send.call_args.kwargs["timeout"], 180)
+            response.__enter__.return_value = [event(raw)]
+            with self.assertRaisesRegex(ValueError, "未完成"):
+                _call_gemini("逐字稿", "標題", "fake")
             self.assertEqual(res_gemini['summary'], "模型萃取出的精確摘要段落。")
             self.assertEqual(len(res_gemini['decisions']), 2)
             self.assertEqual(res_gemini['action_items'][0]['assignee'], "小明")
