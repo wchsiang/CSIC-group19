@@ -1,5 +1,62 @@
 # AI interaction log — A, B, C & D modules
 
+## 連線狀態、會議列表同步與更新提示（整合 PR #23 的自動同步）（2026-11-23 至 2026-12-17）
+
+AI 工具：Claude Code（Claude Opus 5.5）。使用者：jasony038。分支：`feat/unified-sync`。初版（Draft PR #22，分支 `feat/remote-updates`：一律只提示、以內容雜湊偵測 AI 整理）在 C 模組 PR #23 合併前完成，保留不變；#23 已實作開啟中會議的自動同步，依提示 6 起以目前的 `origin/main` 為基礎，改為調整 #23 的自動同步。以下只列出產生本 PR 程式、文件或決策的提示。
+
+使用者提示原文（依時間順序）：
+1. 「Currently, the app only syncs when updating a record or hit the reload button. Propose: 1. When and how to sync 2. How to resolve conflict」
+2. 「fix meeting list not update immediately after local changes」
+3. 原文分行（保留原本的層級）：
+    - 「PR 1 includes:」
+        - 「Connection status」
+        - 「Meeting list:」
+            - 「Check for title + transcript updates (not checking summary; current behavior) periodically and update the list on local or remote updates」
+            - 「Mark updated meetings blue」
+        - 「Title + transcript:」
+            - 「Showing that the meeting was updated, but not automatically applying」
+                - 「dirty: save as a new meeting or discard changes」
+                - 「not dirty: update (not showing diff)」
+        - 「Summary:」
+            - 「Check for updates by hashing」
+    - 「Not includes:」
+        - 「Diffs and merging」
+        - 「Summary versioning」
+4. 「Blue bg only. Changing the position of list items is not good. But how to sort the meetings?」、「Leave it as a problem remaining」
+5. 「Bold text + single dot」、「Put the dot in the date line, bring back the blue background, and: 1. Not bolding 2. Bolding but not wrapping I choose 1 in this PR」
+6. 「然後我就放置了超過半個月還沒審完發 PR。現在 `origin/main` 已經有 `summary_revision` 了，直接從那邊改。然後對舊測試的變更不要放在第一個 commit。」
+7. 選項回覆：「沒有未儲存編輯也不在編輯狀態時自動載入。還沒確認過 C 是怎麼處理在編輯狀態但還沒有任何變更時是怎麼處理的。」、「合併為一個輪詢 (Recommended)」
+8. 「目前（指 `origin/main`）會議列表、C 與 D 都有各自的同步按鈕。有什麼建議？」
+9. 「先確認一下 C 和 D 的變動對自動同步的影響」
+10. 原文分三行：
+    - 「移除列表重新整理和 C 的立即同步，加頁首立即同步」
+    - 「D 不適合用現有的方式同步，另外處理」
+    - 「然後合併變更的部份無限期擱置」
+11. 原文分三行：
+    - 「不要用 emoji。」
+    - 「然後 `/collaboration` 應該也可以用 `ETag`？」
+    - 「還有，改成自動同步關閉時也不會自動同步會議列表。」
+12. 「於是標題列越來越亂了。可以怎麼調整？」，選項回覆：「Sync status becomes a menu (Recommended)」
+
+採用（各 commit）：
+1. `test: sync poll, sync menu, update notices and list marks (failing)`：只新增測試，未修改既有測試（提示 6）；新測試使用獨立的 `syncBrowser()`。
+2. `feat: ETag on meeting list and collaboration state`：清單（提示 1）與 `/collaboration`（提示 11）未變更時回傳 304。
+3. `feat: connection status, meeting list sync and update notices`：以單一輪詢取代 C 的計時器並顯示連線狀態（提示 1、3、7）；本分頁寫入後立即更新清單（提示 2）；沒有輸入也不在編輯時自動載入，否則顯示提示（提示 3、7）；AI 整理以 `summary_revision` 判斷（提示 6）；清單標示（提示 3～5）；頁首同步選單取代清單「重新整理」與 C 的「立即同步」（AI 依提示 8 建議，使用者依提示 10、12 決定）；「自動同步」關閉時不輪詢清單（提示 11）。既有測試的修改放在此 commit（提示 6）。
+4. `docs: sync changes to C's auto-sync (#23), decisions and handoff`：`DECISIONS.md`、README、`docs/meeting_input.md`、`docs/module_c.md` 與本紀錄。
+
+修改與未採用：
+- Draft PR #22 依提示 3 一律只提示、以內容雜湊偵測 AI 整理。依提示 6～7 改為沿用 #23 的自動載入規則與 `summary_revision`，不加入雜湊；清單標示的樣式（提示 4～5）沿用。
+- 清單標示：AI 初版為左側藍色邊條、淺藍底色與「· 其他裝置已更新」文字。依提示 4 改為只留底色，再依提示 5 改為圓點放在日期行、保留底色且不加粗。清單排序依提示 4 列為尚待解決。
+- AI 實作時查證 #23 的行為：編輯表單開著但未修改時也視為編輯中；自動檢查在編輯中只在協作區顯示警告，每次檢查都再跳出提示；切換會議後、AI 整理載入前可能以上一個會議的 `summary_revision` 比較而誤報。新版以提示面板取代警告，並在 AI 整理載入前不比較。
+- 提示 9 查證 C／D 寫入的影響：會議、AI 整理、成員與確認的變更都能由清單或 `/collaboration` 偵測；D 的待辦變更不改任何版本號，偵測不到。依提示 10，D 另外處理，合併介面無限期擱置。
+- AI 依提示 10 先做的頁首按鈕含 emoji，依提示 11 改為純文字。AI 將「自動同步」由 C 的協作區移到頁首，因其在提示 11 後控制所有輪詢，而協作區在未開啟會議時隱藏。
+- 提示 12：AI 提出「同步收成選單」「設定集中到對話框」「兩者皆做」，使用者選第一案；後兩案會改動 B 的設定對話框與 C 的名稱輸入，未在本 PR 處理。手機寬度下同步選單與「我的名稱」仍無法同列。
+
+驗證（2026-12-17）：`python -m unittest discover -s tests -v` 全數通過；`node --check static/app.js` 通過；`node --test tests/test_frontend.cjs` 59 項通過。每個 commit 皆在乾淨的工作副本上執行：測試 commit 時既有前端測試 25 項通過、新測試 34 項與 Python 3 項如預期失敗；伺服器 commit 後 Python 全數通過；前端 commit 後全數通過。以暫存資料庫啟動 `app.py` 確認清單與 `/collaboration` 的 ETag／304，並以無頭 Chromium 截圖確認頁首與同步選單（桌面與 390 px 寬）。尚未以實體裝置驗證；GitHub Actions 結果待推送後確認。
+尚待：依 AI_USAGE_GUIDELINES.md，本 PR 涉及並行寫入的處理，需至少一位組員逐行審查，並請 C 的作者確認協作區的變更；作者在 PR 勾選已逐行閱讀並能自行說明，審查者確認 PR 中的修改說明與風險和實際差異相符；實體裝置的人工驗收；D 的待辦同步；清單排序；手機頁首排版。
+
+---
+
 ## C 模組：雙人加入、共同確認與同步（2026-12-15）
 
 工具：Antigravity（Gemini 4 Hydrogen）。
