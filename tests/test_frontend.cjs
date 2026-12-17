@@ -590,7 +590,8 @@ function fakeServer(state) {
     if (url.endsWith('/collaboration')) {
       const body = {meeting_id: id, meeting_revision: meeting.revision,
         summary_revision: state.summaries[id]?.summary_revision ?? null, participants: [], confirmations: [],
-        consensus: {status: 'no_summary', confirmed_count: 0, required_count: 2, is_confirmed: false}};
+        consensus: {status: 'no_summary', confirmed_count: 0, required_count: 2, is_confirmed: false},
+        ...state.collab?.[id]};   // changes made on other devices, such as confirmations
       const etag = JSON.stringify(body);
       if (options.headers?.['If-None-Match'] === etag) { state.collab304 = (state.collab304 || 0) + 1; return json(304, null, etag); }
       return json(200, body, etag);
@@ -1149,4 +1150,37 @@ test('a failed open-meeting check still updates the list and keeps the mark; the
   await settle();
   assert.equal(e('transcript').value, '他的版本');
   assert.deepEqual(marked({e}), []);
+});
+test('the collaboration ETag belongs to one meeting: another meeting is fetched without it', async () => {
+  const other = {...MEETING, id: 'm2', title: '另一場'};
+  const {context, server} = await syncing({meetings: [MEETING, other]});
+  // Polls only: opening a meeting also loads its state once, through C's loadCollaboration.
+  const collabPolls = id => server.requests.filter(r => r.url === `/api/meetings/${id}/collaboration` && r.options.headers);
+  await context.syncNow();
+  const m1Tag = collabPolls('m1')[0].options.headers['If-None-Match'];
+  assert.ok(m1Tag);
+  context.render({...other});
+  await settle();
+  await context.syncNow();
+  await context.syncNow();
+  const [first, second] = collabPolls('m2').map(r => r.options.headers['If-None-Match']);
+  assert.equal(first, undefined);                       // m1's tag is never sent for m2
+  assert.ok(second && second !== m1Tag);
+});
+test('a changed collaboration state replaces the cached one and its ETag', async () => {
+  const {context, state, server} = await syncing({summaries: {m1: SUMMARY}});
+  const todoLoads = () => server.requests.filter(r => r.url.startsWith('/api/action-items')).length;
+  const collabPolls = () => server.requests.filter(r => r.url === '/api/meetings/m1/collaboration');
+  await context.syncNow();
+  const oldTag = collabPolls().at(-1).options.headers['If-None-Match'];
+  const before = state.collab304;
+  state.collab = {m1: {confirmations: [{member_name: '小華', summary_revision: 1, status: 'confirmed',
+    note: '', confirmed_at: '2026-12-17T02:00:00Z', is_outdated: false}]}};
+  await context.syncNow();                              // 200 with the confirmation
+  assert.equal(state.collab304, before);
+  assert.equal(todoLoads(), 1);                         // the confirmation was compared and applied
+  await context.syncNow();                              // 304 against the new tag
+  assert.notEqual(collabPolls().at(-1).options.headers['If-None-Match'], oldTag);
+  assert.equal(state.collab304, before + 1);
+  assert.equal(todoLoads(), 1);                         // the cached state is the new one
 });
