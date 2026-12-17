@@ -37,12 +37,22 @@ AI 工具：Claude Code（Claude Opus 5.5）。使用者：jasony038。分支：
     - 「然後 `/collaboration` 應該也可以用 `ETag`？」
     - 「還有，改成自動同步關閉時也不會自動同步會議列表。」
 12. 「於是標題列越來越亂了。可以怎麼調整？」，選項回覆：「Sync status becomes a menu (Recommended)」
+13. 「自動載入更新時會議列表會閃一下藍點。」
+14. 「改成 `aria-current="true"` 時不顯示」
+15. 原文分兩行：
+    - 「我忘記了==」
+    - 「延遲只要是在同一個 poll 都算可接受」
+
+    選項回覆：「Go back to the earlier fix (Recommended)」
+16. 「如果列表更新成功，但是會議更新失敗的話？」
 
 採用（各 commit）：
 1. `test: sync poll, sync menu, update notices and list marks (failing)`：只新增測試，未修改既有測試（提示 6）；新測試使用獨立的 `syncBrowser()`。
 2. `feat: ETag on meeting list and collaboration state`：清單（提示 1）與 `/collaboration`（提示 11）未變更時回傳 304。
 3. `feat: connection status, meeting list sync and update notices`：以單一輪詢取代 C 的計時器並顯示連線狀態（提示 1、3、7）；本分頁寫入後立即更新清單（提示 2）；沒有輸入也不在編輯時自動載入，否則顯示提示（提示 3、7）；AI 整理以 `summary_revision` 判斷（提示 6）；清單標示（提示 3～5）；頁首同步選單取代清單「重新整理」與 C 的「立即同步」（AI 依提示 8 建議，使用者依提示 10、12 決定）；「自動同步」關閉時不輪詢清單（提示 11）。既有測試的修改放在此 commit（提示 6）。
 4. `docs: sync changes to C's auto-sync (#23), decisions and handoff`：`DECISIONS.md`、README、`docs/meeting_input.md`、`docs/module_c.md` 與本紀錄。
+5. `test: no list mark flash; poll timeout covers loading an update (failing)`：自動載入時清單不閃現圓點、載入更新的請求受輪詢逾時限制，以及開啟中的會議檢查失敗時清單仍更新並保持標示（提示 13、15、16）。
+6. `fix: no list mark flash when an update is loaded at once`：同一次輪詢中先檢查開啟中的會議再繪製清單，只把較新的版本視為其他裝置的更新；載入更新的請求加上輪詢的逾時（提示 13、15）。
 
 修改與未採用：
 - Draft PR #22 依提示 3 一律只提示、以內容雜湊偵測 AI 整理。依提示 6～7 改為沿用 #23 的自動載入規則與 `summary_revision`，不加入雜湊；清單標示的樣式（提示 4～5）沿用。
@@ -51,8 +61,9 @@ AI 工具：Claude Code（Claude Opus 5.5）。使用者：jasony038。分支：
 - 提示 9 查證 C／D 寫入的影響：會議、AI 整理、成員與確認的變更都能由清單或 `/collaboration` 偵測；D 的待辦變更不改任何版本號，偵測不到。依提示 10，D 另外處理，合併介面無限期擱置。
 - AI 依提示 10 先做的頁首按鈕含 emoji，依提示 11 改為純文字。AI 將「自動同步」由 C 的協作區移到頁首，因其在提示 11 後控制所有輪詢，而協作區在未開啟會議時隱藏。
 - 提示 12：AI 提出「同步收成選單」「設定集中到對話框」「兩者皆做」，使用者選第一案；後兩案會改動 B 的設定對話框與 C 的名稱輸入，未在本 PR 處理。手機寬度下同步選單與「我的名稱」仍無法同列。
+- 提示 13：圓點閃現是因為清單先繪製、開啟中的會議後載入。AI 先提出延後繪製清單；依提示 14 改為開啟中的會議一律不標示，但與「開啟中的會議在載入更新前保持標示」的設計衝突，依提示 15 接受同一次輪詢內的延遲，改回延後繪製清單。檢查時發現自動載入時取得會議的請求不受輪詢逾時限制，請求停住時輪詢會停止，一併修正。提示 16：AI 逐一說明開啟中的會議檢查失敗時的行為（清單仍在同一次輪詢更新、該會議保持標示、下次輪詢重試），並補上對應測試；其中 `/collaboration` 回傳 500 的測試在修正前也通過，用於防止回歸。
 
-驗證（2026-12-17）：`python -m unittest discover -s tests -v` 全數通過；`node --check static/app.js` 通過；`node --test tests/test_frontend.cjs` 59 項通過。每個 commit 皆在乾淨的工作副本上執行：測試 commit 時既有前端測試 25 項通過、新測試 34 項與 Python 3 項如預期失敗；伺服器 commit 後 Python 全數通過；前端 commit 後全數通過。以暫存資料庫啟動 `app.py` 確認清單與 `/collaboration` 的 ETag／304，並以無頭 Chromium 截圖確認頁首與同步選單（桌面與 390 px 寬）。尚未以實體裝置驗證；GitHub Actions 結果待推送後確認。
+驗證（2026-12-17）：`python -m unittest discover -s tests -v` 全數通過；`node --check static/app.js` 通過；`node --test tests/test_frontend.cjs` 62 項通過。每個 commit 皆在乾淨的工作副本上執行：測試 commit 時既有前端測試 25 項通過、新測試 34 項與 Python 3 項如預期失敗；伺服器 commit 後 Python 全數通過；前端 commit 後全數通過。以暫存資料庫啟動 `app.py` 確認清單與 `/collaboration` 的 ETag／304，並以無頭 Chromium 截圖確認頁首與同步選單（桌面與 390 px 寬）。尚未以實體裝置驗證；GitHub Actions 結果待推送後確認。
 尚待：依 AI_USAGE_GUIDELINES.md，本 PR 涉及並行寫入的處理，需至少一位組員逐行審查，並請 C 的作者確認協作區的變更；作者在 PR 勾選已逐行閱讀並能自行說明，審查者確認 PR 中的修改說明與風險和實際差異相符；實體裝置的人工驗收；D 的待辦同步；清單排序；手機頁首排版。
 
 ---

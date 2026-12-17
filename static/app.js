@@ -1195,7 +1195,7 @@ async function syncMeetingState(forceReload = false, { signal } = {}) {
         }
       }
       const beforeFetch = editSnapshot();
-      const latest = await api(`/api/meetings/${targetId}`);
+      const latest = await api(`/api/meetings/${targetId}`, { signal });   // within the poll's timeout
       if (!current || current.id !== targetId) return;
       if (changedDuringFetch(beforeFetch) || (!forceReload && isEditingCurrent())) {
         notice();
@@ -1314,6 +1314,7 @@ function poll({force = false, meeting = false} = {}) {
         signal: controller?.signal,
       });
       if (response.status >= 500) throw new Error(`server error ${response.status}`);
+      let meetings = null;
       if (response.status === 304) syncSucceeded();
       else {
         const body = await response.json();
@@ -1324,13 +1325,15 @@ function poll({force = false, meeting = false} = {}) {
         }
         sync.etag = response.headers?.get?.('ETag') || null;
         syncSucceeded();
-        applyList(body.meetings);
+        meetings = body.meetings;
       }
       // The open meeting: in automatic polls and on request (立即同步), not after this tab's own
       // writes with 自動同步 off. Its own failures are reported in the collaboration area, not as offline.
       if (current && (meeting || autoSync()) && remote?.kind !== 'deleted') {
         await syncMeetingState(false, { signal: controller?.signal });
       }
+      // Drawn after the open meeting is checked, so an update loaded at once is never marked.
+      if (meetings) applyList(meetings);
     } catch { syncFailed(); }
     finally {
       window.clearTimeout(sync.timeout);
@@ -1351,8 +1354,9 @@ function applyList(meetings) {
   loadTodos();   // the list changed: a meeting's to-dos may have come or gone with it
 }
 function updatedElsewhere(row) {
-  // Not seen: created on another device after this tab loaded the list.
-  return seen.get(row.id) !== row.revision;
+  // Not seen: created on another device after this tab loaded the list. Only a newer revision
+  // counts: a list older than what this tab has loaded or saved is not a change elsewhere.
+  return !seen.has(row.id) || row.revision > seen.get(row.id);
 }
 function refreshMarks() { if (sync.meetings) renderList(sync.meetings); }
 
