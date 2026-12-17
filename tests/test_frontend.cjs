@@ -1103,3 +1103,50 @@ test('立即同步 over unsaved input shows the notice instead of asking to disc
   assert.equal(e('transcript').value, '我還沒儲存');
   assert.deepEqual(panel(e).buttons, ['另存為新會議', '捨棄變更並載入最新版']);
 });
+test('an update loaded at once never marks the list, not even for a moment', async () => {
+  const {context, state, e} = await syncing();
+  const drawn = [];                                     // every mark the list is drawn with
+  const append = e('meetings').append;
+  e('meetings').append = function (...nodes) {
+    for (const node of nodes) if (node.dataset?.updated === 'true') drawn.push(node.dataset.id);
+    return append.apply(this, nodes);
+  };
+  update(state, {transcript: '他的版本'});
+  await context.syncNow();
+  await settle();
+  assert.equal(e('transcript').value, '他的版本');
+  assert.deepEqual(drawn, []);
+});
+test('a hung request while loading an update is cut off by the poll timeout', {timeout: 2000}, async () => {
+  const {context, state, timers, pollTimers, e} = await syncing();
+  update(state, {transcript: '他的版本'});
+  const fetch = context.fetch;
+  context.fetch = (url, options = {}) => (url === '/api/meetings/m1' && !options.method
+    ? new Promise((_, reject) => options.signal?.addEventListener('abort', () => reject(new Error('aborted'))))
+    : fetch(url, options));
+  const pending = context.syncNow();
+  await settle();
+  [...timers.values()].find(t => t.ms === 5000).fn();
+  await pending;
+  assert.equal(pollTimers().length, 1);                // the next poll is scheduled
+  assert.equal(e('transcript').value, '一\n二\n三');
+  assert.deepEqual(marked({e}), ['m1']);               // the list is still drawn, the update not loaded
+});
+test('a failed open-meeting check still updates the list and keeps the mark; the next poll loads it', async () => {
+  const {context, state, e} = await syncing();
+  update(state, {transcript: '他的版本'});
+  const fetch = context.fetch;
+  let fail = true;
+  context.fetch = async (url, options = {}) => (fail && url === '/api/meetings/m1/collaboration'
+    ? json(500, {error: '伺服器錯誤'}) : fetch(url, options));
+  await context.syncNow();
+  assert.deepEqual(marked({e}), ['m1']);
+  assert.equal(e('transcript').value, '一\n二\n三');
+  assert.match(e('collab-status').textContent, /自動同步失敗/);
+  assert.equal(e('sync-label').textContent, '已同步');   // only the list request counts toward offline
+  fail = false;
+  await context.syncNow();
+  await settle();
+  assert.equal(e('transcript').value, '他的版本');
+  assert.deepEqual(marked({e}), []);
+});
