@@ -16,8 +16,10 @@ function browser(draft, storage = new Map(draft ? [['csic19.meeting-input.draft.
     return elements.get(id);
   };
   const context = vm.createContext({
-    document: {getElementById: element, querySelectorAll: () => [], createElement: () => element(Symbol()), body: {append() {}}},
-    window: {confirm: () => true, addEventListener() {}},
+    document: {getElementById: element, querySelectorAll: () => [], createElement: () => element(Symbol()), body: {append() {}},
+      visibilityState: 'visible', addEventListener() {}},
+    // The sync poll's timers are not run here; see syncBrowser for tests that step them.
+    window: {confirm: () => true, addEventListener() {}, setTimeout: () => 0, clearTimeout() {}},
     localStorage: {getItem: k => storage.get(k) || null, setItem: (k,v) => storage.set(k,v), removeItem: k => storage.delete(k)},
     fetch: async () => ({ok: true, json: async () => ({meetings: []})}),
     TextDecoder, Date, console, Blob, URL, setTimeout: fn => fn(),
@@ -145,7 +147,7 @@ test('delete confirms, sends the visible revision and preserves input on conflic
   let requests = 0;
   let conflict = true;
   context.fetch = async (url, options) => {
-    if (!options) return {ok: true, json: async () => ({meetings: []})};
+    if (options?.method !== 'DELETE') return {ok: true, json: async () => ({meetings: []})};   // list polls
     requests++;
     assert.equal(url, '/api/meetings/original');
     assert.equal(options.method, 'DELETE');
@@ -335,7 +337,7 @@ test('sync warns without overwriting unsaved edits and reloads when clean', asyn
   };
   await context.syncMeetingState(false);
   assert.equal(e('transcript').value, '本地未存');
-  assert.equal(e('collab-status').dataset.error, 'true');
+  assert.equal(e('conflict-panel').hidden, false);   // a notice instead of a warning repeated every poll
 
   vm.runInContext('dirty = false;', context);
   await context.syncMeetingState(false);
@@ -449,18 +451,15 @@ test('stale async responses do not overwrite switched meeting and 404/error sync
   assert.equal(e('collab-status').dataset.error, 'true');
   assert.match(e('collab-status').textContent, /自動同步失敗/);
 
-  let listed = 0;
   context.fetch = async (url) => {
-    if (url === '/api/meetings') listed++;
     if (url === '/api/meetings/m2/collaboration') {
       return {ok: false, status: 404, json: async () => ({error: '找不到會議。'})};
     }
     return {ok: true, json: async () => ({meetings: []})};
   };
   await context.syncMeetingState(false);
-  assert.equal(e('collab-status').dataset.error, 'true');
-  assert.match(e('collab-status').textContent, /已被其他成員刪除/);
-  assert.ok(listed >= 1);
+  assert.equal(e('conflict-panel').hidden, false);
+  assert.match(e('conflict-text').textContent, /已在其他裝置刪除/);
 });
 
 test('manual sync protects transcript and summary edits started while fetching latest data', async () => {
@@ -485,10 +484,9 @@ test('manual sync protects transcript and summary edits started while fetching l
     }
     return {ok: true, json: async () => ({items: [], meetings: []})};
   };
-  await e('sync-now').onclick();
+  await context.syncMeetingState(true);   // C's 立即同步 button is gone; a 409 on confirming still does this
   assert.equal(e('transcript').value, '同步期間剛輸入的文字');
   assert.equal(e('collab-status').dataset.error, 'true');
-  assert.equal(e('transcript').disabled, false);
 
   // Case 2: user opens summary edit form while /api/meetings/m1 is in flight.
   vm.runInContext('dirty = false;', context);

@@ -9,8 +9,11 @@ let pendingDraft = null;
 let storedDraft = null;
 let currentSummary = null;
 let currentCollaboration = null;
-let syncTimer = null;
 let syncInFlight = false;
+let collabCache = null;      // the open meeting's last collaboration state and its ETag, for 304s
+let remote = null;           // the open meeting changed elsewhere: {kind: 'updated' | 'deleted', revision}
+let summaryRemote = false;   // its summary changed elsewhere
+const seen = new Map();      // meeting id -> revision this tab has seen; others are marked in the list
 
 function draftKey() { return `csic19.draft.${current?.id ?? 'new'}`; }
 function readDraft(recoverLegacy = false) {
@@ -76,7 +79,7 @@ function saveDraft() {
     storedDraft = {key, raw};
   } catch { status('草稿無法保存在瀏覽器，請手動儲存會議。', true); }
 }
-function markDirty() { dirty = true; count(); status('尚未儲存', false, { toast: false }); saveDraft(); }
+function markDirty() { dirty = true; count(); status('尚未儲存', false, { toast: false }); saveDraft(); renderRemote(); }
 
 const activeToasts = new Set();
 function showToast(message, error = false) {
@@ -123,8 +126,12 @@ function count() {
   $('count').textContent = `${$('transcript').value.length.toLocaleString()} / 100,000 字`;
 }
 function render(meeting) {
-  $('conflict-panel').hidden = true;
+  remote = null;
+  renderRemote();
+  summaryRemote = false;
+  renderSummaryRemote();
   current = meeting;
+  if (meeting) seen.set(meeting.id, meeting.revision);
   $('title').value = meeting?.title || '';
   $('transcript').value = meeting?.transcript || '';
   $('metadata').textContent = meeting ? `最後儲存：${new Date(meeting.updated_at).toLocaleString()} · 版本 ${meeting.revision}` : '';
@@ -136,15 +143,15 @@ function render(meeting) {
     button.setAttribute('aria-current', String(button.dataset.id === meeting?.id));
   });
   readDraft();
+  refreshMarks();
 
   if (meeting) {
     $('summary-section').hidden = false;
+    currentSummary = undefined;   // not loaded yet: the sync has nothing to compare it with
     loadSummary(meeting.id);
-    startAutoSync();
   } else {
     currentSummary = null;
     currentCollaboration = null;
-    stopAutoSync();
     $('summary-section').hidden = true;
     if ($('summary-edit-form')) $('summary-edit-form').hidden = true;
     if ($('edit-summary')) $('edit-summary').hidden = true;
@@ -153,39 +160,43 @@ function render(meeting) {
 function mayLeave() {
   return !busy && (!dirty || window.confirm('有尚未儲存的內容，確定要離開這份輸入嗎？'));
 }
-async function loadList() {
-  try {
-    const { meetings } = await api('/api/meetings');
-    $('meetings').replaceChildren();
-    $('list-status').textContent = meetings.length ? `${meetings.length} 場會議` : '尚無會議，建立第一份紀錄。';
-    for (const meeting of meetings) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.dataset.id = meeting.id;
-      button.setAttribute('aria-current', String(current?.id === meeting.id));
-      const title = document.createElement('span');
-      title.textContent = meeting.title;
-      const date = document.createElement('small');
-      date.textContent = new Date(meeting.updated_at).toLocaleString();
-      button.append(title, date);
-      button.onclick = async () => {
-        if (!mayLeave()) return;
-        setBusy(true);
-        try {
-          const saved = await api(`/api/meetings/${meeting.id}`);
-          render(saved);
-          status('已載入儲存的內容。');
-        } catch (error) { status(error.message, true); }
-        finally { setBusy(false); }
-      };
-      $('meetings').append(button);
+function renderList(meetings) {
+  sync.meetings = meetings;
+  $('meetings').replaceChildren();
+  $('list-status').textContent = meetings.length ? `${meetings.length} 場會議` : '尚無會議，建立第一份紀錄。';
+  for (const meeting of meetings) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.id = meeting.id;
+    button.setAttribute('aria-current', String(current?.id === meeting.id));
+    const title = document.createElement('span');
+    title.textContent = meeting.title;
+    const date = document.createElement('small');
+    date.textContent = new Date(meeting.updated_at).toLocaleString();
+    button.dataset.updated = String(updatedElsewhere(meeting));
+    if (button.dataset.updated === 'true') {
+      const tag = document.createElement('span');
+      tag.className = 'updated-tag';   // for screen readers; sighted users see the blue background
+      tag.textContent = '（其他裝置已更新）';
+      date.append(tag);
     }
-  } catch (error) { $('list-status').textContent = `無法載入會議：${error.message}`; }
-  loadTodos();
+    button.append(title, date);
+    button.onclick = async () => {
+      if (!mayLeave()) return;
+      setBusy(true);
+      try {
+        const saved = await api(`/api/meetings/${meeting.id}`);
+        render(saved);
+        status('已載入儲存的內容。');
+      } catch (error) { status(error.message, true); }
+      finally { setBusy(false); }
+    };
+    $('meetings').append(button);
+  }
 }
 function setBusy(value) {
   busy = value;
-  for (const id of ['title', 'transcript', 'save', 'delete', 'new', 'refresh', 'import-file', 'restore', 'discard', 'keep-draft', 'save-copy', 'reload-latest', 'download', 'generate-summary', 'open-settings', 'edit-summary', 'add-action-item', 'save-summary-edit', 'cancel-summary-edit', 'join-meeting', 'sync-now', 'confirm-summary', 'request-revision', 'revoke-confirmation']) {
+  for (const id of ['title', 'transcript', 'save', 'delete', 'new', 'import-file', 'restore', 'discard', 'keep-draft', 'save-copy', 'reload-latest', 'close-meeting', 'download', 'reload-summary', 'generate-summary', 'open-settings', 'edit-summary', 'add-action-item', 'save-summary-edit', 'cancel-summary-edit', 'join-meeting', 'sync-now', 'confirm-summary', 'request-revision', 'revoke-confirmation']) {
     const el = $(id);
     if (el) el.disabled = value;
   }
@@ -210,11 +221,10 @@ async function saveMeeting(asCopy = false) {
     const cleared = pendingDraft || clearDraft();
     render(saved);
     if (cleared) status(asCopy ? '已另存為新會議，原會議未被修改。' : '已儲存。');
-    await loadList();
+    await syncAfterWrite();
   } catch (error) {
     if (current && !asCopy && (error.status === 409 || error.status === 404)) {
-      $('conflict-panel').hidden = false;
-      $('reload-latest').hidden = error.status === 404;
+      showRemote(error.status === 404 ? 'deleted' : 'updated');
     }
     status(error.message, true);
   }
@@ -235,18 +245,23 @@ $('delete').onclick = async () => {
       headers: {'Content-Type': 'application/json', ...memberHeaders()},
       body: JSON.stringify({revision: current.revision}),
     });
+    seen.delete(current.id);
     const cleared = clearDraft();
     render(null);
     if (cleared) status('已刪除會議。');
-    await loadList();
+    await syncAfterWrite();
     $('title').focus();
   } catch (error) {
     status(error.message, true);
-    if (error.status === 404 || error.status === 409) await loadList();
+    if (error.status === 404 || error.status === 409) await syncAfterWrite();
   } finally { setBusy(false); }
 };
 $('reload-latest').onclick = async () => {
-  if (busy || !current || !window.confirm('確定捨棄目前輸入並載入最新版？建議先下載文字備份。')) return;
+  if (busy || !current) return;
+  // Ask only when something would be lost: unsaved input, or an open AI 整理 edit form.
+  const question = dirty ? '確定捨棄目前輸入並載入最新版？建議先下載文字備份。'
+    : isEditingCurrent() ? '確定捨棄編輯中的 AI 整理並載入最新版？' : null;
+  if (question && !window.confirm(question)) return;
   setBusy(true);
   try {
     const latest = await api(`/api/meetings/${current.id}`);
@@ -270,8 +285,13 @@ $('download').onclick = () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   status('已請求下載目前文字，請確認瀏覽器下載結果；此操作不會儲存到會議資料庫。');
 };
+$('close-meeting').onclick = () => {
+  if (busy || (dirty && !window.confirm('確定捨棄目前輸入？此會議已不存在，建議先下載文字備份。'))) return;
+  clearDraft();
+  render(null);
+  status('');
+};
 $('new').onclick = () => { if (mayLeave()) { render(null); status(''); $('title').focus(); } };
-$('refresh').onclick = loadList;
 window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
 $('keep-draft').onchange = () => {
   if ($('keep-draft').checked) saveDraft();
@@ -444,6 +464,8 @@ async function loadSummary(meetingId) {
     if (current?.id !== meetingId) return;
     if (error.status === 404) {
       currentSummary = null;
+      summaryRemote = false;
+      renderSummaryRemote();
       $('summary-content').hidden = true;
       if ($('summary-edit-form')) $('summary-edit-form').hidden = true;
       if ($('edit-summary')) $('edit-summary').hidden = true;
@@ -462,6 +484,8 @@ async function loadSummary(meetingId) {
 
 function renderSummary(data) {
   currentSummary = data;
+  summaryRemote = false;
+  renderSummaryRemote();
   $('summary-content').hidden = false;
   if ($('summary-edit-form')) $('summary-edit-form').hidden = true;
   if ($('edit-summary')) $('edit-summary').hidden = false;
@@ -624,6 +648,8 @@ $('edit-summary').onclick = () => {
 
   $('summary-content').hidden = true;
   $('summary-edit-form').hidden = false;
+  renderSummaryRemote();
+  renderRemote();
   $('edit-summary-text').focus();
 };
 
@@ -634,6 +660,8 @@ $('add-action-item').onclick = () => {
 $('cancel-summary-edit').onclick = () => {
   $('summary-edit-form').hidden = true;
   $('summary-content').hidden = false;
+  renderSummaryRemote();
+  renderRemote();
 };
 
 $('save-summary-edit').onclick = async () => {
@@ -1122,22 +1150,47 @@ function changedDuringFetch(before) {
   );
 }
 
-async function syncMeetingState(forceReload = false) {
+// A 304 means nothing changed since the last state, which is compared again: a change held back
+// while something was being edited is loaded once editing ends.
+async function fetchCollaboration(meetingId, signal) {
+  const cached = collabCache?.id === meetingId ? collabCache : null;
+  const response = await fetch(`/api/meetings/${meetingId}/collaboration`,
+    { headers: cached ? { 'If-None-Match': cached.etag } : {}, signal });
+  if (response.status === 304 && cached) return cached.data;
+  const body = await response.json();
+  if (!response.ok) {
+    const error = new Error(body.error || '操作失敗，請稍後再試。');
+    error.status = response.status;
+    throw error;
+  }
+  const etag = response.headers?.get?.('ETag');
+  collabCache = etag ? { id: meetingId, etag, data: body } : null;
+  return body;
+}
+
+// Loads the open meeting's changes from other devices only when nothing is unsaved and nothing is
+// being edited; otherwise shows notices (showRemote, summaryRemote) and leaves the choice to the user.
+async function syncMeetingState(forceReload = false, { signal } = {}) {
   if (!current || syncInFlight) return;
   const targetId = current.id;
   syncInFlight = true;
   try {
-    const collab = await api(`/api/meetings/${targetId}/collaboration`);
+    const collab = await fetchCollaboration(targetId, signal);
     if (!current || current.id !== targetId) return;
-    const remoteChanged = (
-      collab.meeting_revision !== current.revision ||
-      (collab.summary_revision ?? null) !== (currentSummary?.summary_revision ?? null)
-    );
-    if (remoteChanged) {
+    const meetingChanged = collab.meeting_revision > current.revision;
+    // Until the open meeting's summary has loaded there is nothing to compare it with.
+    const summaryChanged = currentSummary !== undefined &&
+      (collab.summary_revision ?? 0) > (currentSummary?.summary_revision ?? 0);
+    const notice = () => {
+      renderCollaboration(collab);
+      if (meetingChanged) showRemote('updated', collab.meeting_revision);
+      if (summaryChanged) { summaryRemote = true; renderSummaryRemote(); }
+    };
+    if (meetingChanged || summaryChanged) {
       if (isEditingCurrent()) {
         if (!forceReload || !window.confirm('目前有尚未儲存的原文或整理修改。載入最新版將捨棄未儲存變更，是否繼續？')) {
-          renderCollaboration(collab);
-          collabStatus('⚠️ 其他成員已更新會議原文或整理結果，已保留你的未儲存輸入；請先另存或手動處理衝突。', true);
+          notice();
+          if (forceReload) collabStatus('⚠️ 其他成員已更新會議原文或整理結果，已保留你的未儲存輸入；請先另存或手動處理衝突。', true);
           return;
         }
       }
@@ -1145,7 +1198,7 @@ async function syncMeetingState(forceReload = false) {
       const latest = await api(`/api/meetings/${targetId}`);
       if (!current || current.id !== targetId) return;
       if (changedDuringFetch(beforeFetch) || (!forceReload && isEditingCurrent())) {
-        renderCollaboration(collab);
+        notice();
         collabStatus('⚠️ 同步期間偵測到未儲存編輯，已保留你的輸入。', true);
         return;
       }
@@ -1163,9 +1216,8 @@ async function syncMeetingState(forceReload = false) {
   } catch (error) {
     if (!current || current.id !== targetId) return;
     if (error.status === 404) {
-      stopAutoSync();
-      collabStatus('⚠️ 此會議已被其他成員刪除；如有需要請先下載文字備份或另存新會議。', true);
-      loadList();
+      collabCache = null;
+      showRemote('deleted');
       return;
     }
     if (forceReload) collabStatus(`同步失敗：${error.message}`, true);
@@ -1173,21 +1225,6 @@ async function syncMeetingState(forceReload = false) {
   } finally {
     syncInFlight = false;
   }
-}
-
-function stopAutoSync() {
-  if (syncTimer && typeof clearInterval === 'function') {
-    clearInterval(syncTimer);
-  }
-  syncTimer = null;
-}
-
-function startAutoSync() {
-  stopAutoSync();
-  if (typeof setInterval !== 'function' || !$('auto-sync')?.checked) return;
-  syncTimer = setInterval(() => {
-    if (current && !busy) syncMeetingState(false);
-  }, 3000);
 }
 
 $('save-member-btn').onclick = () => {
@@ -1203,23 +1240,179 @@ $('save-member-btn').onclick = () => {
   }
 };
 $('join-meeting').onclick = joinCurrentMeeting;
-$('sync-now').onclick = async () => {
-  if (busy || !current) return;
-  setBusy(true);
-  try {
-    await syncMeetingState(true);
-  } finally {
-    setBusy(false);
-  }
-};
 $('auto-sync').onchange = () => {
-  if ($('auto-sync').checked && current) startAutoSync();
-  else stopAutoSync();
+  if ($('auto-sync').checked) return syncNow();
+  window.clearTimeout(sync.timer);
+  sync.timer = null;
+  renderSyncStatus();
 };
 $('confirm-summary').onclick = () => submitConfirmation('confirmed');
 $('request-revision').onclick = () => submitConfirmation('needs_revision');
 $('revoke-confirmation').onclick = revokeMyConfirmation;
 
+// ── Multi-device sync ─────────────────────────────────────────────────────
+// One poll: the meeting list, then the open meeting's collaboration state (syncMeetingState); both
+// answer an unchanged poll with an empty 304. The list marks meetings changed elsewhere. With 自動同步
+// off nothing is polled by itself: only 立即同步 and this tab's own writes refresh.
+const SYNC_TIMEOUT_MS = 5000;
+const SYNC_DELAYS_MS = [3000, 3000, 6000, 12000, 30000]; // indexed by consecutive failures
+const OFFLINE_AFTER_FAILURES = 2;
+const sync = {etag: null, timer: null, timeout: null, inFlight: null, failures: 0, offline: false, lastSync: null,
+  meetings: null};
+
+function syncDelay() { return SYNC_DELAYS_MS[Math.min(sync.failures, SYNC_DELAYS_MS.length - 1)]; }
+function syncHidden() { return document.visibilityState === 'hidden'; }
+function autoSync() { return $('auto-sync').checked; }
+function scheduleSync() {
+  window.clearTimeout(sync.timer);
+  sync.timer = syncHidden() || !autoSync() ? null : window.setTimeout(poll, syncDelay());
+}
+function syncNow(options) {
+  window.clearTimeout(sync.timer);
+  sync.timer = null;
+  return poll(options);
+}
+// After this tab's own write: refresh the list although the write still holds `busy`, and never
+// settle for a poll that started before the write, since its list may predate it.
+function syncAfterWrite() {
+  window.clearTimeout(sync.timer);
+  sync.timer = null;
+  const run = () => poll({force: true});
+  return sync.inFlight ? sync.inFlight.then(run) : run();
+}
+function renderSyncStatus() {
+  const time = sync.lastSync ? sync.lastSync.toLocaleTimeString() : null;
+  const paused = !sync.offline && !autoSync();
+  $('sync-status').dataset.offline = String(sync.offline);
+  $('sync-status').dataset.paused = String(paused);
+  $('sync-label').textContent = sync.offline ? '離線' : paused ? '未自動同步' : '已同步';
+  $('sync-time').textContent = sync.offline || paused ? ` · ${time ? `最後同步 ${time}` : '尚未同步'}` : '';
+  $('sync-status').title = time ? `最後同步 ${time}` : '';
+  $('sync-last').textContent = time ? `最後同步 ${time}` : '尚未同步';
+  $('offline-hint').hidden = !sync.offline;
+}
+function syncSucceeded() {
+  sync.failures = 0;
+  sync.offline = false;
+  sync.lastSync = new Date();
+  renderSyncStatus();
+}
+function syncFailed() {
+  sync.failures++;
+  if (sync.failures >= OFFLINE_AFTER_FAILURES) sync.offline = true;
+  renderSyncStatus();
+}
+function poll({force = false, meeting = false} = {}) {
+  if (sync.inFlight) return sync.inFlight;
+  if (busy && !force) { scheduleSync(); return Promise.resolve(); }
+  sync.inFlight = (async () => {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    sync.timeout = controller ? window.setTimeout(() => controller.abort(), SYNC_TIMEOUT_MS) : null;
+    try {
+      const response = await fetch('/api/meetings', {
+        headers: sync.etag ? {'If-None-Match': sync.etag} : {},
+        signal: controller?.signal,
+      });
+      if (response.status >= 500) throw new Error(`server error ${response.status}`);
+      if (response.status === 304) syncSucceeded();
+      else {
+        const body = await response.json();
+        if (!response.ok) {
+          // A 4xx is a bug, not a connectivity problem: report it without going offline.
+          $('list-status').textContent = `無法載入會議：${body.error || response.status}`;
+          return;
+        }
+        sync.etag = response.headers?.get?.('ETag') || null;
+        syncSucceeded();
+        applyList(body.meetings);
+      }
+      // The open meeting: in automatic polls and on request (立即同步), not after this tab's own
+      // writes with 自動同步 off. Its own failures are reported in the collaboration area, not as offline.
+      if (current && (meeting || autoSync()) && remote?.kind !== 'deleted') {
+        await syncMeetingState(false, { signal: controller?.signal });
+      }
+    } catch { syncFailed(); }
+    finally {
+      window.clearTimeout(sync.timeout);
+      sync.inFlight = null;
+      scheduleSync();
+    }
+  })();
+  return sync.inFlight;
+}
+function applyList(meetings) {
+  if (!sync.meetings) {
+    // The first list is the baseline: nothing is "updated elsewhere" yet.
+    for (const row of meetings) {
+      if (!seen.has(row.id)) seen.set(row.id, row.revision);
+    }
+  }
+  renderList(meetings);
+  loadTodos();   // the list changed: a meeting's to-dos may have come or gone with it
+}
+function updatedElsewhere(row) {
+  // Not seen: created on another device after this tab loaded the list.
+  return seen.get(row.id) !== row.revision;
+}
+function refreshMarks() { if (sync.meetings) renderList(sync.meetings); }
+
+// The open meeting changed on another device while something is unsaved or being edited. With
+// unsaved input the user can save it as a new meeting or discard it; otherwise they can update.
+function showRemote(kind, revision) {
+  remote = {kind, revision};
+  renderRemote();
+}
+function renderRemote() {
+  $('conflict-panel').hidden = !remote;
+  if (!remote) return;
+  const deleted = remote.kind === 'deleted';
+  const what = deleted ? '此會議已在其他裝置刪除。'
+    : `此會議已在其他裝置更新${remote.revision ? `（版本 ${remote.revision}）` : ''}。`;
+  const choice = !dirty ? '' : deleted ? '你的輸入尚未儲存，可以另存為新會議，或捨棄變更。'
+    : '你的輸入尚未儲存，可以另存為新會議，或捨棄變更並載入最新版。';
+  $('conflict-text').textContent = what + choice;
+  $('save-copy').hidden = !dirty;
+  $('reload-latest').hidden = deleted;
+  $('reload-latest').textContent = dirty ? '捨棄變更並載入最新版' : '更新';
+  $('close-meeting').hidden = !deleted;
+  $('close-meeting').textContent = dirty ? '捨棄變更' : '關閉';
+}
+function renderSummaryRemote() {
+  $('summary-remote').hidden = !summaryRemote;
+  if (!summaryRemote) return;
+  const editing = !$('summary-edit-form').hidden;
+  $('summary-remote-text').textContent = editing
+    ? 'AI 整理已在其他裝置更新。載入最新版會捨棄你的編輯；直接儲存會因版本不符而失敗。'
+    : 'AI 整理已在其他裝置更新。';
+  $('reload-summary').textContent = editing ? '捨棄編輯並載入最新版' : '載入最新版';
+}
+$('reload-summary').onclick = async () => {
+  if (busy || !current) return;
+  if (!$('summary-edit-form').hidden && !window.confirm('確定捨棄編輯中的 AI 整理並載入最新版？')) return;
+  await loadSummary(current.id);
+};
+// The sync menu (the header's status): close it on a click elsewhere or Escape.
+document.addEventListener('click', event => {
+  if ($('sync-menu').open && !$('sync-menu').contains(event.target)) $('sync-menu').open = false;
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && $('sync-menu').open) { $('sync-menu').open = false; $('sync-status').focus(); }
+});
+// The one manual sync, in the sync menu: the list and the open meeting.
+// Changes found are handled as in a poll: loaded, or a notice while something is unsaved or edited.
+$('sync-now').onclick = () => syncNow({meeting: true});
+function startSync() {
+  document.addEventListener('visibilitychange', () => {
+    if (syncHidden()) { window.clearTimeout(sync.timer); sync.timer = null; }
+    else if (autoSync()) return syncNow();
+  });
+  window.addEventListener('focus', () => { if (autoSync()) return syncNow(); });
+  window.addEventListener('online', () => { if (autoSync()) return syncNow(); });
+  window.addEventListener('offline', () => { sync.offline = true; renderSyncStatus(); });
+  renderSyncStatus();
+  return syncNow();
+}
+
 readMemberName();
 readDraft(true);
-loadList();
+startSync();

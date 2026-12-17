@@ -110,7 +110,7 @@ class MeetingAPI(unittest.TestCase):
                                      {'title': '標題', 'transcript': '內容'}, Origin='https://example.com')[0], 403)
 
     def test_ui_assets_are_served(self):
-        for path, expected in [('/', b'<!doctype html>'), ('/app.js', b'loadList'), ('/style.css', b':root')]:
+        for path, expected in [('/', b'<!doctype html>'), ('/app.js', b'renderList'), ('/style.css', b':root')]:
             with urlopen(self.base + path) as response:
                 self.assertEqual(response.status, 200)
                 self.assertIn(expected, response.read())
