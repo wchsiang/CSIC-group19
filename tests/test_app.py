@@ -6,6 +6,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 from http.server import ThreadingHTTPServer
 
@@ -110,10 +111,145 @@ class MeetingAPI(unittest.TestCase):
                                      {'title': '標題', 'transcript': '內容'}, Origin='https://example.com')[0], 403)
 
     def test_ui_assets_are_served(self):
-        for path, expected in [('/', b'<!doctype html>'), ('/app.js', b'loadList'), ('/style.css', b':root')]:
+        for path, expected in [('/', b'<!doctype html>'), ('/app.js', b'renderList'), ('/style.css', b':root')]:
             with urlopen(self.base + path) as response:
                 self.assertEqual(response.status, 200)
                 self.assertIn(expected, response.read())
+
+    # --- Meeting list as the sync poll target ---
+
+    def poll(self, etag=None):
+        headers = {'If-None-Match': etag} if etag else {}
+        try:
+            response = urlopen(Request(self.base + '/api/meetings', headers=headers))
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, response.headers.get('ETag'), response.read()
+
+    def test_unchanged_list_returns_304(self):
+        self.create()
+        status, etag, body = self.poll()
+        self.assertEqual(status, 200)
+        self.assertTrue(etag)
+        status, again, body = self.poll(etag)
+        self.assertEqual((status, body), (304, b''))
+        self.assertEqual(again, etag)
+        # A list of tags, as browsers may send, also matches.
+        self.assertEqual(self.poll(f'"other", {etag}')[0], 304)
+        self.assertEqual(self.poll('"stale"')[0], 200)
+
+    def test_list_etag_changes_on_every_kind_of_change(self):
+        _, empty_tag, _ = self.poll()
+        meeting = self.create()                                     # added
+        _, tag1, _ = self.poll(empty_tag)
+        self.assertNotEqual(tag1, empty_tag)
+        path = f"/api/meetings/{meeting['id']}"
+        text = meeting['transcript']
+        updated = self.request(path, 'PUT', {'title': meeting['title'], 'transcript': text + '\n新增一行',
+                                             'revision': 1})[1]
+        status, tag2, _ = self.poll(tag1)                           # transcript line added
+        self.assertEqual(status, 200)
+        updated = self.request(path, 'PUT', {'title': meeting['title'], 'transcript': text.split('\n')[0],
+                                             'revision': updated['revision']})[1]
+        status, tag3, _ = self.poll(tag2)                           # line removed
+        self.assertEqual(status, 200)
+        self.request(path, 'DELETE', {'revision': updated['revision']})
+        status, tag4, body = self.poll(tag3)                        # meeting removed
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['meetings'], [])
+        self.assertEqual(len({empty_tag, tag1, tag2, tag3}), 4)
+        self.assertEqual(tag4, empty_tag)
+
+    def test_collaboration_etag_changes_with_members_and_revisions(self):
+        meeting = self.create()
+        path = f"/api/meetings/{meeting['id']}/collaboration"
+
+        def get(etag=None):
+            try:
+                response = urlopen(Request(self.base + path, headers={'If-None-Match': etag} if etag else {}))
+            except HTTPError as error:
+                response = error
+            with response:
+                return response.status, response.headers.get('ETag'), response.read()
+
+        status, tag, _ = get()
+        self.assertEqual(status, 200)
+        self.assertTrue(tag)
+        self.assertEqual(get(tag)[:2], (304, tag))
+        self.request(f"/api/meetings/{meeting['id']}/participants", 'POST', {'member_name': '小明'})
+        status, joined, _ = get(tag)                                # a member joined
+        self.assertEqual(status, 200)
+        self.request(f"/api/meetings/{meeting['id']}", 'PUT',
+                     {'title': meeting['title'], 'transcript': '新內容', 'revision': 1})
+        status, saved, body = get(joined)                           # meeting_revision
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['meeting_revision'], 2)
+        self.assertEqual(len({tag, joined, saved}), 3)
+
+    def test_collaboration_etag_changes_with_summaries_and_confirmations(self):
+        meeting = self.create()
+        mid = meeting['id']
+        base = f'/api/meetings/{mid}'
+        host = {'X-Member-Name': quote('小明')}
+
+        def get(etag=None, path=base + '/collaboration'):
+            try:
+                response = urlopen(Request(self.base + path, headers={'If-None-Match': etag} if etag else {}))
+            except HTTPError as error:
+                response = error
+            with response:
+                return response.status, response.headers.get('ETag'), response.read()
+
+        tags = [get()[1]]
+
+        def changed(label):
+            status, tag, _ = get(tags[-1])
+            self.assertEqual(status, 200, label)
+            self.assertNotIn(tag, tags, label)
+            self.assertEqual(get(tag)[:2], (304, tag), label)        # and unchanged right after
+            tags.append(tag)
+
+        for name in ('小明', '小華'):
+            self.request(base + '/participants', 'POST', {'member_name': name})
+        changed('members joined')
+        self.assertEqual(self.request(base + '/summary', 'POST', {'provider': 'heuristic'}, **host)[0], 201)
+        changed('summary generated')
+        self.request(base + '/confirmations', 'POST',
+                     {'member_name': '小明', 'summary_revision': 1, 'status': 'confirmed'})
+        changed('confirmed')
+        self.request(base + '/confirmations', 'POST',
+                     {'member_name': '小華', 'summary_revision': 1, 'status': 'needs_revision', 'note': '改期限'})
+        changed('needs revision')
+        self.assertEqual(self.request(f"{base}/confirmations/{quote('小明')}", 'DELETE', **host)[0], 200)
+        changed('confirmation revoked')
+        status, edited = self.request(base + '/summary', 'PUT', {
+            'summary': '修改後', 'decisions': [], 'action_items': [], 'provider': '人工微調',
+            'summary_revision': 1, 'updated_by': '小明'}, **host)
+        self.assertEqual((status, edited['summary_revision']), (200, 2))
+        changed('summary edited')
+        self.request(base, 'PUT', {'title': meeting['title'], 'transcript': '新內容', 'revision': 1}, **host)
+        changed('meeting saved: the summary is now stale')
+        self.assertEqual(self.request(f"{base}/participants/{quote('小華')}", 'DELETE', **host)[0], 200)
+        changed('member removed')
+
+        # Another meeting in the same state never shares a tag.
+        other = self.create()
+        other_tag = get(path=f"/api/meetings/{other['id']}/collaboration")[1]
+        self.assertNotEqual(other_tag, get(path=f"/api/meetings/{mid}/collaboration")[1])
+        self.assertEqual(get(tags[-1], f"/api/meetings/{other['id']}/collaboration")[0], 200)
+
+        # A deleted meeting is a 404 even when the old tag is sent.
+        self.assertEqual(self.request(base, 'DELETE', {'revision': 2}, **host)[0], 200)
+        status, tag, _ = get(tags[-1])
+        self.assertEqual(status, 404)
+        self.assertIsNone(tag)
+
+    def test_list_has_no_summary_fields(self):
+        # Summaries are checked through the open meeting's collaboration state, not the list.
+        self.create()
+        row = self.request('/api/meetings')[1]['meetings'][0]
+        self.assertEqual(set(row), {'id', 'title', 'revision', 'created_at', 'updated_at'})
 
 
 if __name__ == '__main__':

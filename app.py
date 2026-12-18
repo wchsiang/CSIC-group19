@@ -1,5 +1,6 @@
 """A module: meeting text capture. Python standard library only."""
 import argparse
+import hashlib
 import json
 import re
 import socket
@@ -696,12 +697,19 @@ def _parse_meeting_subpath(path):
 
 def handler_for(store):
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, status, data):
+        def reply(self, status, data, etag=False):
+            """etag=True tags the body with its hash; a matching If-None-Match gets an empty 304."""
             body = json.dumps(data, ensure_ascii=False).encode('utf-8')
+            tag = f'"{hashlib.sha256(body).hexdigest()[:32]}"' if etag else None
+            if tag and tag in [t.strip() for t in self.headers.get('If-None-Match', '').split(',')]:
+                status, body = 304, b''
             self.send_response(status)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            if status != 304:
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
+            if tag:
+                self.send_header('ETag', tag)
             self.end_headers()
             self.wfile.write(body)
 
@@ -768,7 +776,8 @@ def handler_for(store):
                     return self.reply(400, {'error': str(error)})
                 return self.reply(200, {'items': items})
             if path == '/api/meetings':
-                return self.reply(200, {'meetings': store.list()})
+                # Polled by every open tab; the ETag lets unchanged polls return an empty 304.
+                return self.reply(200, {'meetings': store.list()}, etag=True)
             meeting_id, resource, sub = _parse_meeting_subpath(path)
             if meeting_id == '':
                 return self.reply(404, {'error': '找不到 API。'})
@@ -783,7 +792,8 @@ def handler_for(store):
                     return self.reply(200, summary)
                 if resource == 'collaboration' and sub is None:
                     try:
-                        return self.reply(200, store.get_collaboration(meeting_id))
+                        # Polled by the tab that has this meeting open; unchanged polls are an empty 304.
+                        return self.reply(200, store.get_collaboration(meeting_id), etag=True)
                     except KeyError:
                         return self.reply(404, {'error': '找不到會議。'})
                 if resource is None:
