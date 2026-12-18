@@ -136,6 +136,8 @@ Led by: 莊沐學（以 Claude Code 協助實作，見 `docs/prompt_log.md`）�
 - 沿用：自動載入的條件、以 `summary_revision` 判斷 AI 整理的變更、`syncMeetingState` 對同步期間開始的輸入的保護、確認送出遇到 409 時的同步。
 - 本 PR 的修改：
   - 單一輪詢：以一個輪詢取代 C 的 `setInterval`，每次先取 `GET /api/meetings`，再取開啟中會議的 `/collaboration`。兩者都加上 ETag，未變更時回傳空的 304；`/collaboration` 回傳 304 時以上次的狀態重新比較，因此編輯期間暫緩的變更會在結束編輯後的下一次輪詢載入。分頁隱藏時暫停；聚焦、切回分頁、瀏覽器 `online` 事件時立即輪詢。
+    - `/collaboration` 以 ETag 而非 `revision` 判斷是否變更，因為成員與確認的寫入不改 `meeting_revision` 或 `summary_revision`：成員加入、離開或被移除；已加入者再按「加入」（更新 `last_seen_at`，指定角色時也改 `role`）；主持人離開後由其他成員接任（`role`）；確認、要求修改與備註、改變自己的確認或重新確認（`status`、`note`、`confirmed_at`）；撤回確認。`consensus` 隨確認紀錄改變。其餘欄位可由版本號判斷：`summary_stale` 與 `consensus` 的 `stale` 隨 `meeting_revision`，`updated_by` 與確認的 `is_outdated` 隨 `summary_revision`（每次儲存 AI 整理都加 1，包括重新產生）。兩個版本號都沒變時，輪詢仍以結果重繪協作區，確認紀錄變更時重新載入待辦。
+    - `last_seen_at` 只在再按「加入」時更新，沒有心跳，不能用來顯示誰正在線上。D 的待辦變更不在 `/collaboration` 中（見下方「另外處理」）。
   - 會議列表：隨輪詢更新；本分頁儲存或刪除後立即更新，不等下一次輪詢。同一次輪詢中，清單在檢查開啟中的會議之後才繪製，因此自動載入的更新不會在清單閃現標示；代價是清單變更時晚一個 `/collaboration` 請求（自動載入時再加上取得會議的請求）才顯示，兩者都在輪詢的 5 秒逾時內。
   - 連線狀態：清單請求的網路錯誤、超過 5 秒或 5xx 算一次失敗；連續 2 次（或瀏覽器 `offline` 事件）顯示「離線 · 最後同步 HH:MM:SS」，輪詢退避 3 → 6 → 12 → 30 秒。4xx 視為程式錯誤，不算離線。`/collaboration` 的錯誤仍依 C 的方式顯示在協作區。
   - 同步選單：頁首的連線狀態即選單（`<details>`），內含最後同步時間、「立即同步」與「自動同步」。移除會議列表的「重新整理」與協作區的「立即同步」，「自動同步」由協作區移到選單（它現在控制所有輪詢，而協作區在未開啟會議時隱藏）。

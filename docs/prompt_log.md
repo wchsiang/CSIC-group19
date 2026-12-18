@@ -46,6 +46,8 @@ AI 工具：Claude Code（Claude Opus 5.5）。使用者：jasony038。分支：
     選項回覆：「Go back to the earlier fix (Recommended)」
 16. 「如果列表更新成功，但是會議更新失敗的話？」
 17. 「collaboration etag 測試似乎不夠完整」
+18. 「`/collaboration` 哪些變動是從 `revision` 看不出來的？」
+19. 「把這些寫進 DECISIONS.md」
 
 採用（各 commit）：
 1. `test: sync poll, sync menu, update notices and list marks (failing)`：只新增測試，未修改既有測試（提示 6）；新測試使用獨立的 `syncBrowser()`。
@@ -55,6 +57,7 @@ AI 工具：Claude Code（Claude Opus 5.5）。使用者：jasony038。分支：
 5. `test: no list mark flash; poll timeout covers loading an update (failing)`：自動載入時清單不閃現圓點、載入更新的請求受輪詢逾時限制，以及開啟中的會議檢查失敗時清單仍更新並保持標示（提示 13、15、16）。
 6. `fix: no list mark flash when an update is loaded at once`：同一次輪詢中先檢查開啟中的會議再繪製清單，只把較新的版本視為其他裝置的更新；載入更新的請求加上輪詢的逾時（提示 13、15）。
 7. `test: collaboration ETag for every kind of change and per meeting`：伺服器端逐一檢查成員、AI 整理、確認、撤回、編輯、儲存與移除成員都會改變 ETag，不同會議不共用，刪除後舊 ETag 得到 404；前端檢查切換會議不送出前一個會議的 ETag，狀態變更後改用新的快取與 ETag（提示 17）。
+8. `docs: collaboration changes that revisions do not show`：`DECISIONS.md` 列出成員與確認的寫入不改任何版本號，因此 `/collaboration` 以 ETag 判斷；並記錄 `last_seen_at` 沒有心跳（提示 18、19）。
 
 修改與未採用：
 - Draft PR #22 依提示 3 一律只提示、以內容雜湊偵測 AI 整理。依提示 6～7 改為沿用 #23 的自動載入規則與 `summary_revision`，不加入雜湊；清單標示的樣式（提示 4～5）沿用。
