@@ -101,6 +101,9 @@ Led by: 莊沐學（以 Claude Code 協助實作，見 `docs/prompt_log.md`）�
 ## 2026-11-27 — Code steward 交接
 自 2026-11-27 起，由莊沐學接任林為皓的 code steward 職務。
 
+## 2026-12-15 — Code steward 交接
+自 2026-12-15 起，由林為皓接任莊沐學的 code steward 職務。
+
 ## 2026-12-15 — C 模組：雙人加入、協作編輯鎖定與共同確認
 
 狀態：已在 `feat/module-c` 分支實作並通過 Python 後端整合測試（Node.js 前端測試待 CI 執行）。
